@@ -114,72 +114,134 @@
     <p class="empty" id="tools-empty">No tool calls yet.</p>
   </section>
 
-  <section class="memory" aria-labelledby="memory-title">
-    <h2 class="label" id="memory-title"><span>MEMORY</span><span class="label__aside" id="memory-stats">SQLite L0/L1/L2</span></h2>
-    <div class="memory__tabs" role="tablist" aria-label="Memory tiers">
-      <button class="memory__tab" id="tab-notes" role="tab" type="button" aria-selected="true" data-tab="notes">NOTES</button>
-      <button class="memory__tab" id="tab-episodes" role="tab" type="button" aria-selected="false" data-tab="episodes">EPISODES</button>
-      <button class="memory__tab" id="tab-explore" role="tab" type="button" aria-selected="false" data-tab="explore">EXPLORE</button>
-    </div>
-
-    <div class="memory__panel" id="panel-notes" role="tabpanel" aria-labelledby="tab-notes">
-      <div class="memory__meta">
-        <div class="memory__budget" title="L0 pinned working memory budget">
-          <span class="memory__budget-label" id="memory-l0-label">L0 0/3,000</span>
-          <div class="memory__budget-bar"><div class="memory__budget-fill" id="memory-l0-fill"></div></div>
-        </div>
-        <button class="memory__toggle" id="memory-show-deleted" type="button" hidden aria-pressed="false">Show removed</button>
+  <section class="memory" id="memory-section" aria-labelledby="memory-title">
+    <h2 class="label" id="memory-title">
+      <span>MEMORY</span>
+      <span class="tools__aside">
+        <button class="tools__defs" id="memory-expand" type="button" aria-haspopup="dialog" title="Open Memory Explorer in a wide view">EXPAND</button>
+        <span class="label__aside num" id="memory-stats">SQLite L0/L1/L2</span>
+      </span>
+    </h2>
+    <div class="memory__body" id="memory-body">
+      <div class="memory__tabs" role="tablist" aria-label="Memory tiers">
+        <button class="memory__tab" id="tab-notes" role="tab" type="button" aria-selected="true" data-tab="notes">NOTES</button>
+        <button class="memory__tab" id="tab-episodes" role="tab" type="button" aria-selected="false" data-tab="episodes">EPISODES</button>
+        <button class="memory__tab" id="tab-explore" role="tab" type="button" aria-selected="false" data-tab="explore">EXPLORE</button>
       </div>
-      <ul class="memory__files" id="memory-files"></ul>
-      <p class="empty" id="memory-empty">No notes yet.</p>
-      <div class="memory__reader" id="memory-reader" hidden>
-        <div class="memory__current">
-          <p id="memory-current" aria-live="polite"></p>
-          <button class="memory__follow" id="memory-follow" type="button" hidden>Follow model</button>
-        </div>
-        <pre class="memory__view" id="memory-view"></pre>
-      </div>
-    </div>
 
-    <div class="memory__panel" id="panel-episodes" role="tabpanel" aria-labelledby="tab-episodes" hidden>
-      <ul class="memory__files" id="episode-list"></ul>
-      <p class="empty" id="episode-empty">No episodes archived yet.</p>
-      <div class="memory__reader" id="episode-reader" hidden>
-        <div class="memory__current">
-          <p id="episode-current" aria-live="polite"></p>
+      <div class="memory__panel" id="panel-notes" role="tabpanel" aria-labelledby="tab-notes">
+        <div class="memory__meta">
+          <div class="memory__budget" title="L0 pinned working memory budget">
+            <span class="memory__budget-label" id="memory-l0-label">L0 0/3,000</span>
+            <div class="memory__budget-bar"><div class="memory__budget-fill" id="memory-l0-fill"></div></div>
+          </div>
+          <button class="memory__toggle" id="memory-show-deleted" type="button" hidden aria-pressed="false">Show removed</button>
         </div>
-        <pre class="memory__view" id="episode-view"></pre>
+        <ul class="memory__files" id="memory-files"></ul>
+        <p class="empty" id="memory-empty">No notes yet.</p>
+        <div class="memory__reader" id="memory-reader" hidden>
+          <div class="memory__current">
+            <p id="memory-current" aria-live="polite"></p>
+            <div class="memory__actions">
+              <button class="memory__follow" id="memory-follow" type="button" hidden>Follow</button>
+              <button class="memory__close" id="memory-close" type="button" aria-label="Close note" title="Close">×</button>
+            </div>
+          </div>
+          <pre class="memory__view" id="memory-view"></pre>
+        </div>
       </div>
-    </div>
 
-    <div class="memory__panel memory__panel--explore" id="panel-explore" role="tabpanel" aria-labelledby="tab-explore" hidden>
-      <form class="explore__form" id="explore-form">
-        <div class="explore__controls">
-          <div class="explore__modes" role="group" aria-label="Query mode">
-            <button class="explore__mode" id="explore-mode-search" type="button" aria-pressed="true" data-mode="search">FTS5</button>
+      <div class="memory__panel" id="panel-episodes" role="tabpanel" aria-labelledby="tab-episodes" hidden>
+        <div class="memory__filter-row">
+          <input class="explore__input" id="episode-filter" type="search" placeholder="Filter episodes by title or turn…" autocomplete="off" spellcheck="false">
+        </div>
+        <ul class="memory__files" id="episode-list"></ul>
+        <p class="empty" id="episode-empty">No episodes archived yet.</p>
+        <div class="memory__reader" id="episode-reader" hidden>
+          <div class="memory__current">
+            <p id="episode-current" aria-live="polite"></p>
+            <button class="memory__close" id="episode-close" type="button" aria-label="Close episode" title="Close">×</button>
+          </div>
+          <pre class="memory__view" id="episode-view"></pre>
+        </div>
+      </div>
+
+      <div class="memory__panel memory__panel--explore" id="panel-explore" role="tabpanel" aria-labelledby="tab-explore" hidden>
+        <div class="explore__toolbar">
+          <div class="explore__modes" role="group" aria-label="Explore mode">
+            <button class="explore__mode" id="explore-mode-stream" type="button" aria-pressed="true" data-mode="stream">STREAM</button>
+            <button class="explore__mode" id="explore-mode-search" type="button" aria-pressed="false" data-mode="search">SEARCH</button>
             <button class="explore__mode" id="explore-mode-sql" type="button" aria-pressed="false" data-mode="sql">SQL</button>
           </div>
-          <div class="explore__presets">
-            <button class="explore__chip" type="button" data-preset="describe" title="Show tables and auto-discovered JSON paths">Schema</button>
-            <button class="explore__chip" type="button" data-preset="recent" title="Latest 20 L2 events">Recent</button>
-            <button class="explore__chip" type="button" data-preset="tools" title="Tool call counts and failures">Tools</button>
+          <button class="explore__chip" id="explore-refresh" type="button" title="Refresh current view">↻</button>
+        </div>
+
+        <div class="explore__bar" id="explore-bar-stream">
+          <div class="explore__filters" id="stream-filters" role="group" aria-label="Event kind filter">
+            <button class="explore__chip" type="button" data-filter="all" aria-pressed="true">All</button>
+            <button class="explore__chip" type="button" data-filter="observation" aria-pressed="false">Obs</button>
+            <button class="explore__chip" type="button" data-filter="tool" aria-pressed="false">Tools</button>
+            <button class="explore__chip" type="button" data-filter="memory" aria-pressed="false">Mem</button>
+            <button class="explore__chip" type="button" data-filter="reasoning" aria-pressed="false">Reason</button>
+            <button class="explore__chip" type="button" data-filter="compaction" aria-pressed="false">Rotate</button>
           </div>
         </div>
-        <div class="explore__input-row">
-          <input class="explore__input" id="explore-input" type="text" placeholder="Search events, notes, episodes (FTS5)…" autocomplete="off" spellcheck="false">
-          <button class="explore__run" id="explore-run" type="submit">RUN</button>
+
+        <form class="explore__bar explore__form" id="explore-bar-search" hidden>
+          <div class="explore__input-row">
+            <input class="explore__input" id="search-input" type="search" placeholder="Full-text search (FTS5)…" autocomplete="off" spellcheck="false">
+            <select class="explore__select" id="search-scope" aria-label="Search scope">
+              <option value="all">All</option>
+              <option value="events">Events</option>
+              <option value="episodes">Episodes</option>
+              <option value="notes">Notes</option>
+            </select>
+            <button class="explore__run" type="submit">GO</button>
+          </div>
+        </form>
+
+        <form class="explore__bar explore__form" id="explore-bar-sql" hidden>
+          <div class="explore__presets">
+            <button class="explore__chip" type="button" data-preset="schema">Schema</button>
+            <button class="explore__chip" type="button" data-preset="mem_tools">Mem calls</button>
+            <button class="explore__chip" type="button" data-preset="locations">Locations</button>
+            <button class="explore__chip" type="button" data-preset="failures">Failures</button>
+            <button class="explore__chip" type="button" data-preset="notes">Notes</button>
+          </div>
+          <div class="explore__sql-row">
+            <textarea class="explore__textarea" id="sql-input" rows="2" placeholder="SELECT seq, turn, kind, name FROM events ORDER BY seq DESC LIMIT 25 (Ctrl/Cmd+Enter)" spellcheck="false"></textarea>
+            <button class="explore__run" type="submit">RUN</button>
+          </div>
+        </form>
+
+        <div class="explore__workspace">
+          <div class="explore__results" id="explore-results">
+            <p class="empty" id="explore-status">Loading recent L2 events…</p>
+          </div>
+          <div class="memory__reader explore__detail" id="explore-detail" hidden>
+            <div class="memory__current">
+              <p id="explore-detail-title" aria-live="polite"></p>
+              <button class="memory__close" id="explore-detail-close" type="button" aria-label="Close detail" title="Close">×</button>
+            </div>
+            <pre class="memory__view" id="explore-detail-view"></pre>
+          </div>
         </div>
-      </form>
-      <div class="memory__reader explore__reader">
-        <div class="memory__current">
-          <p id="explore-status">Read-only L1/L2 memory explorer</p>
-        </div>
-        <pre class="memory__view" id="explore-view">Click Schema, Recent, or Tools, or run an FTS5 search / read-only SQL query.</pre>
       </div>
     </div>
   </section>
   </div>
 </div>
+
+<dialog class="defs memdialog" id="memdialog" aria-labelledby="memdialog-title">
+  <h2 class="label" id="memdialog-title">
+    <span>MEMORY EXPLORER</span>
+    <span class="tools__aside">
+      <span class="label__aside num" id="memdialog-stats"></span>
+      <button class="defs__close" id="memdialog-close" type="button" aria-label="Close">CLOSE</button>
+    </span>
+  </h2>
+  <div class="memdialog__slot" id="memdialog-slot"></div>
+</dialog>
 
 <dialog class="defs" id="defs" aria-labelledby="defs-title">
   <h2 class="label" id="defs-title">

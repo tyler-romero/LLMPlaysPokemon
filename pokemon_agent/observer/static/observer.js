@@ -48,6 +48,13 @@ const ui = {
   partyCount: $("party-count"),
   badges: $("badges"),
   badgeCount: $("badge-count"),
+  memorySection: $("memory-section"),
+  memoryBody: $("memory-body"),
+  memoryExpand: $("memory-expand"),
+  memDialog: $("memdialog"),
+  memDialogSlot: $("memdialog-slot"),
+  memDialogStats: $("memdialog-stats"),
+  memDialogClose: $("memdialog-close"),
   memoryFiles: $("memory-files"),
   memoryEmpty: $("memory-empty"),
   memoryStats: $("memory-stats"),
@@ -57,6 +64,7 @@ const ui = {
   memoryReader: $("memory-reader"),
   memoryCurrent: $("memory-current"),
   memoryFollow: $("memory-follow"),
+  memoryClose: $("memory-close"),
   memoryView: $("memory-view"),
   tabNotes: $("tab-notes"),
   tabEpisodes: $("tab-episodes"),
@@ -64,17 +72,29 @@ const ui = {
   panelNotes: $("panel-notes"),
   panelEpisodes: $("panel-episodes"),
   panelExplore: $("panel-explore"),
+  episodeFilter: $("episode-filter"),
   episodeList: $("episode-list"),
   episodeEmpty: $("episode-empty"),
   episodeReader: $("episode-reader"),
   episodeCurrent: $("episode-current"),
+  episodeClose: $("episode-close"),
   episodeView: $("episode-view"),
-  exploreForm: $("explore-form"),
-  exploreInput: $("explore-input"),
-  exploreStatus: $("explore-status"),
-  exploreView: $("explore-view"),
+  exploreModeStream: $("explore-mode-stream"),
   exploreModeSearch: $("explore-mode-search"),
   exploreModeSql: $("explore-mode-sql"),
+  exploreRefresh: $("explore-refresh"),
+  exploreBarStream: $("explore-bar-stream"),
+  exploreBarSearch: $("explore-bar-search"),
+  exploreBarSql: $("explore-bar-sql"),
+  streamFilters: $("stream-filters"),
+  searchInput: $("search-input"),
+  searchScope: $("search-scope"),
+  sqlInput: $("sql-input"),
+  exploreResults: $("explore-results"),
+  exploreDetail: $("explore-detail"),
+  exploreDetailTitle: $("explore-detail-title"),
+  exploreDetailView: $("explore-detail-view"),
+  exploreDetailClose: $("explore-detail-close"),
   sound: $("sound"),
 };
 
@@ -93,8 +113,10 @@ const run = {
   memory: {
     tab: "notes",
     showDeleted: false,
+    episodeFilter: "",
     selected: null,
     selectedEpisode: null,
+    selectedEventSeq: null,
     followModel: true,
     reason: null,
     activity: new Map(),
@@ -102,7 +124,9 @@ const run = {
     deletedNotes: [],
     episodes: [],
     stats: {},
-    exploreMode: "search",
+    exploreMode: "stream",
+    streamFilter: "all",
+    exploreLoaded: false,
   },
 };
 
@@ -788,16 +812,60 @@ function setMemoryTab(tab) {
     btn.setAttribute("aria-selected", String(name === tab));
     panel.hidden = name !== tab;
   }
+  if (tab === "episodes" && run.memory.selectedEpisode === null && run.memory.episodes.length > 0) {
+    openEpisode(run.memory.episodes[0].episode_id);
+  }
+  if (tab === "explore" && !run.memory.exploreLoaded) {
+    run.memory.exploreLoaded = true;
+    loadEventStream();
+  }
 }
 
 for (const btn of [ui.tabNotes, ui.tabEpisodes, ui.tabExplore]) {
   btn.addEventListener("click", () => setMemoryTab(btn.dataset.tab));
 }
 
+// Expand / pop-out Memory Explorer dialog (reparents #memory-body cleanly with zero state duplication).
+ui.memoryExpand.addEventListener("click", () => {
+  ui.memDialogSlot.append(ui.memoryBody);
+  ui.memDialogStats.textContent = ui.memoryStats.textContent;
+  if (!ui.memDialog.open) ui.memDialog.showModal();
+});
+function closeMemDialog() {
+  if (ui.memoryBody.parentElement !== ui.memorySection) ui.memorySection.append(ui.memoryBody);
+}
+ui.memDialog.addEventListener("close", closeMemDialog);
+ui.memDialogClose.addEventListener("click", () => ui.memDialog.close());
+ui.memDialog.addEventListener("click", (event) => {
+  const box = ui.memDialog.getBoundingClientRect();
+  const inside = event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom;
+  if (!inside) ui.memDialog.close();
+});
+
 ui.memoryShowDeleted.addEventListener("click", () => {
   run.memory.showDeleted = !run.memory.showDeleted;
   ui.memoryShowDeleted.setAttribute("aria-pressed", String(run.memory.showDeleted));
   renderMemory();
+});
+
+ui.memoryClose.addEventListener("click", () => {
+  run.memory.selected = null;
+  run.memory.followModel = false;
+  ui.memoryReader.hidden = true;
+  ui.panelNotes.dataset.readerOpen = "false";
+  for (const button of ui.memoryFiles.querySelectorAll("button")) button.removeAttribute("aria-current");
+});
+
+ui.episodeClose.addEventListener("click", () => {
+  run.memory.selectedEpisode = null;
+  ui.episodeReader.hidden = true;
+  ui.panelEpisodes.dataset.readerOpen = "false";
+  for (const button of ui.episodeList.querySelectorAll("button")) button.removeAttribute("aria-current");
+});
+
+ui.episodeFilter.addEventListener("input", () => {
+  run.memory.episodeFilter = ui.episodeFilter.value.trim().toLowerCase();
+  renderEpisodes();
 });
 
 function renderMemory(
@@ -815,9 +883,9 @@ function renderMemory(
   const epCount = run.memory.stats.episodes ?? run.memory.episodes.length;
   const l0Chars = run.memory.stats.l0_chars ?? 0;
   const l0Max = run.memory.stats.l0_max_chars || 3000;
-  if (ui.memoryStats) {
-    ui.memoryStats.textContent = `${evCount.toLocaleString()} ev · ${epCount} ep`;
-  }
+  const summaryLabel = `${evCount.toLocaleString()} ev · ${epCount} ep`;
+  if (ui.memoryStats) ui.memoryStats.textContent = summaryLabel;
+  if (ui.memDialogStats) ui.memDialogStats.textContent = summaryLabel;
   ui.tabNotes.textContent = `NOTES (${run.memory.notes.length})`;
   ui.tabEpisodes.textContent = `EPISODES (${epCount})`;
   ui.memoryL0Label.textContent = `L0 ${l0Chars.toLocaleString()}/${l0Max.toLocaleString()} ch`;
@@ -837,16 +905,13 @@ function renderMemory(
     button.dataset.path = note.key;
     const isDeleted = note.deleted_turn !== null && note.deleted_turn !== undefined;
     if (isDeleted) button.dataset.deleted = "true";
-    const name = el("span");
-    name.append(icon("i-cursor", "cursor"));
     const tag = isDeleted ? "[DEL] " : note.pinned ? "[L0] " : "[L1] ";
-    name.append(el("span", "", `${tag}${note.key}`));
-    const updatedLabel = el(
-      "span",
-      "memory__updated",
-      note.updated_ts ? `t${note.updated_turn} · ${relativeTime(note.updated_ts)}` : `t${note.updated_turn}`,
-    );
-    if (note.updated_ts) updatedLabel.title = `Turn ${note.updated_turn} · ${new Date(note.updated_ts * 1000).toLocaleString()}`;
+    const fullLabel = `${tag}${note.key}`;
+    button.title = fullLabel;
+    const name = el("span");
+    name.append(icon("i-cursor", "cursor"), el("span", "memory__file-label", fullLabel));
+    const updatedLabel = el("span", "memory__updated", `t${note.updated_turn}`);
+    if (note.updated_ts) updatedLabel.title = `Turn ${note.updated_turn} · updated ${relativeTime(note.updated_ts)} (${new Date(note.updated_ts * 1000).toLocaleString()})`;
     button.append(
       name,
       el("span", "memory__activity", activity ? `${activity.action} ${relativeTime(activity.t)}` : ""),
@@ -866,21 +931,28 @@ function renderMemory(
 }
 
 function renderEpisodes() {
-  const eps = run.memory.episodes;
+  const q = run.memory.episodeFilter;
+  const eps = q
+    ? run.memory.episodes.filter((ep) =>
+        `#${ep.episode_id} t${ep.start_turn}-${ep.end_turn} ${ep.title}`.toLowerCase().includes(q),
+      )
+    : run.memory.episodes;
   ui.episodeEmpty.hidden = eps.length > 0;
+  ui.episodeEmpty.textContent = run.memory.episodes.length ? "No episodes match that filter." : "No episodes archived yet.";
   ui.episodeList.replaceChildren(...eps.map((ep) => {
     const item = el("li");
     const button = el("button", "memory__file");
     button.type = "button";
     button.dataset.episodeId = String(ep.episode_id);
+    const label = `#${ep.episode_id} ${ep.title}`;
+    button.title = `${label} (turns ${ep.start_turn}-${ep.end_turn}, ${ep.size.toLocaleString()} chars)`;
     const name = el("span");
-    name.append(icon("i-cursor", "cursor"));
-    name.append(el("span", "", `#${ep.episode_id} ${ep.title}`));
+    name.append(icon("i-cursor", "cursor"), el("span", "memory__file-label", label));
     button.append(
       name,
       el("span", "memory__activity", ""),
       el("span", "memory__updated", `t${ep.start_turn}-${ep.end_turn}`),
-      el("span", "memory__size", `${ep.size} ch`),
+      el("span", "memory__size", `${(ep.size / 1000).toFixed(1)}k`),
     );
     if (ep.episode_id === run.memory.selectedEpisode) button.setAttribute("aria-current", "true");
     button.addEventListener("click", () => openEpisode(ep.episode_id));
@@ -897,6 +969,7 @@ async function openEpisode(episodeId) {
     if (active) button.setAttribute("aria-current", "true");
   }
   ui.episodeReader.hidden = false;
+  ui.panelEpisodes.dataset.readerOpen = "true";
   ui.episodeCurrent.replaceChildren(el("b", "", "EPISODE"), document.createTextNode(`#${episodeId}`));
   try {
     const response = await fetch(`/memory/episode?id=${encodeURIComponent(episodeId)}`);
@@ -907,61 +980,388 @@ async function openEpisode(episodeId) {
   }
 }
 
+// ---------- explore view (Stream / FTS5 Search / SQL) ----------
+
 function setExploreMode(mode) {
   run.memory.exploreMode = mode;
-  ui.exploreModeSearch.setAttribute("aria-pressed", String(mode === "search"));
-  ui.exploreModeSql.setAttribute("aria-pressed", String(mode === "sql"));
-  ui.exploreInput.placeholder =
-    mode === "sql"
-      ? "SELECT turn, kind, name, substr(text,1,80) FROM events ORDER BY seq DESC LIMIT 20"
-      : "Search events, notes, episodes (FTS5)…";
-}
-
-ui.exploreModeSearch.addEventListener("click", () => setExploreMode("search"));
-ui.exploreModeSql.addEventListener("click", () => setExploreMode("sql"));
-
-async function runExplore(url, label) {
-  ui.exploreStatus.textContent = `Running ${label}…`;
-  try {
-    const response = await fetch(url);
-    const text = await response.text();
-    if (!response.ok && response.status !== 400) throw new Error(`HTTP ${response.status}`);
-    ui.exploreStatus.textContent = response.ok ? label : `${label} (error)`;
-    ui.exploreView.textContent = text;
-  } catch (err) {
-    ui.exploreStatus.textContent = `${label} failed`;
-    ui.exploreView.textContent = `Couldn't query memory store (${err.message || "unavailable"}).`;
+  for (const [name, btn, bar] of [
+    ["stream", ui.exploreModeStream, ui.exploreBarStream],
+    ["search", ui.exploreModeSearch, ui.exploreBarSearch],
+    ["sql", ui.exploreModeSql, ui.exploreBarSql],
+  ]) {
+    btn.setAttribute("aria-pressed", String(name === mode));
+    bar.hidden = name !== mode;
+  }
+  if (mode === "stream") loadEventStream();
+  else if (mode === "search") {
+    ui.searchInput.focus();
+    if (!ui.searchInput.value.trim()) {
+      ui.exploreResults.replaceChildren(el("p", "empty", "Type keywords, \"phrases\", or prefix* to search L1/L2 via FTS5."));
+    }
+  } else if (mode === "sql") {
+    ui.sqlInput.focus();
+    if (!ui.sqlInput.value.trim()) {
+      ui.exploreResults.replaceChildren(el("p", "empty", "Pick a preset above or write any read-only SELECT query (Ctrl/Cmd+Enter)."));
+    }
   }
 }
 
-ui.exploreForm.addEventListener("submit", (event) => {
+for (const btn of [ui.exploreModeStream, ui.exploreModeSearch, ui.exploreModeSql]) {
+  btn.addEventListener("click", () => setExploreMode(btn.dataset.mode));
+}
+
+function closeExploreDetail() {
+  run.memory.selectedEventSeq = null;
+  ui.exploreDetail.hidden = true;
+  ui.exploreDetail.parentElement.dataset.detailOpen = "false";
+  for (const row of ui.exploreResults.querySelectorAll(".ev-row")) row.removeAttribute("aria-current");
+}
+ui.exploreDetailClose.addEventListener("click", closeExploreDetail);
+
+async function fetchSqlRaw(sql) {
+  const response = await fetch(`/memory/query?sql=${encodeURIComponent(sql)}`);
+  const text = await response.text();
+  return { ok: response.ok, status: response.status, text };
+}
+
+function parseJsonLines(sqlText) {
+  const lines = sqlText.split("\n");
+  const rows = [];
+  for (let i = 2; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || (line.startsWith("(") && line.endsWith(")"))) continue;
+    try {
+      rows.push(JSON.parse(line));
+    } catch {
+      // skip non-JSON line
+    }
+  }
+  return rows;
+}
+
+const STREAM_WHERE = {
+  all: "1=1",
+  observation: "kind = 'observation'",
+  tool: "kind = 'tool'",
+  memory: "kind = 'tool' AND (name LIKE 'memory_%' OR name LIKE 'note_%' OR name = 'subagent')",
+  reasoning: "kind = 'reasoning'",
+  compaction: "kind = 'compaction'",
+};
+
+async function loadEventStream() {
+  const where = STREAM_WHERE[run.memory.streamFilter] || "1=1";
+  const sql =
+    "SELECT json_object('seq', seq, 'turn', turn, 'kind', kind, 'name', name, 'ok', ok, " +
+    "'loc', json_extract(payload_json, '$.state.location'), " +
+    "'xy', json_extract(payload_json, '$.state.map_coordinates'), " +
+    "'preview', substr(replace(replace(text, char(10), ' '), char(13), ' '), 1, 95)) AS j " +
+    `FROM events WHERE ${where} ORDER BY seq DESC LIMIT 50`;
+  ui.exploreResults.replaceChildren(el("p", "empty", "Loading events…"));
+  try {
+    const res = await fetchSqlRaw(sql);
+    if (!res.ok) throw new Error(res.text || `HTTP ${res.status}`);
+    const rows = parseJsonLines(res.text);
+    if (!rows.length) {
+      ui.exploreResults.replaceChildren(el("p", "empty", "No events match this filter yet."));
+      return;
+    }
+    const list = el("div", "ev-list");
+    for (const ev of rows) {
+      const btn = el("button", "ev-row");
+      btn.type = "button";
+      btn.dataset.seq = String(ev.seq);
+      if (ev.seq === run.memory.selectedEventSeq) btn.setAttribute("aria-current", "true");
+      const meta = el("span", "ev-meta", `t${ev.turn} #${ev.seq}`);
+      const kindLabel = ev.kind === "observation" ? "obs" : ev.kind === "compaction" ? "rotate" : ev.kind === "reasoning" ? "think" : ev.name || ev.kind;
+      const tag = el("span", "ev-tag", ev.ok === 0 ? `${kindLabel} ✗` : kindLabel);
+      if (ev.ok === 0) tag.dataset.ok = "false";
+      let summary = ev.preview || "";
+      if (ev.kind === "observation") {
+        const coords = Array.isArray(ev.xy) ? ` (${ev.xy[0]},${ev.xy[1]})` : "";
+        summary = ev.loc ? `${ev.loc}${coords}` : summary || "state observation";
+      }
+      const preview = el("span", "ev-preview", summary || "(no text)");
+      btn.title = `Turn ${ev.turn} · seq ${ev.seq} · ${kindLabel}: ${summary}`;
+      btn.append(meta, tag, preview);
+      btn.addEventListener("click", () => openEventDetail(ev.seq));
+      list.append(btn);
+    }
+    ui.exploreResults.replaceChildren(list);
+  } catch (err) {
+    ui.exploreResults.replaceChildren(el("p", "empty", `Failed to load events: ${err.message || "unavailable"}`));
+  }
+}
+
+for (const chip of ui.streamFilters.querySelectorAll(".explore__chip")) {
+  chip.addEventListener("click", () => {
+    run.memory.streamFilter = chip.dataset.filter;
+    for (const c of ui.streamFilters.querySelectorAll(".explore__chip")) {
+      c.setAttribute("aria-pressed", String(c === chip));
+    }
+    loadEventStream();
+  });
+}
+
+async function fetchFullEventField(seq, col) {
+  // Reconstruct long fields in 320-char chunks so store.py's 400-char cell cap never truncates them.
+  const sql =
+    `WITH RECURSIVE c(pos, chunk) AS (` +
+    `SELECT 1, substr(COALESCE(${col}, ''), 1, 320) FROM events WHERE seq = ${seq} ` +
+    `UNION ALL ` +
+    `SELECT pos + 320, substr(COALESCE((SELECT ${col} FROM events WHERE seq = ${seq}), ''), pos + 320, 320) ` +
+    `FROM c WHERE pos + 320 <= length(COALESCE((SELECT ${col} FROM events WHERE seq = ${seq}), '')) AND pos < 16000` +
+    `) SELECT json_object('c', chunk) FROM c`;
+  const res = await fetchSqlRaw(sql);
+  if (!res.ok) return "";
+  return parseJsonLines(res.text).map((r) => r.c || "").join("");
+}
+
+async function openEventDetail(seq) {
+  run.memory.selectedEventSeq = seq;
+  for (const row of ui.exploreResults.querySelectorAll(".ev-row")) {
+    const active = Number(row.dataset.seq) === seq;
+    row.toggleAttribute("aria-current", active);
+    if (active) row.setAttribute("aria-current", "true");
+  }
+  ui.exploreDetail.hidden = false;
+  ui.exploreDetail.parentElement.dataset.detailOpen = "true";
+  ui.exploreDetailTitle.replaceChildren(el("b", "", "EVENT"), document.createTextNode(`#${seq}`));
+  ui.exploreDetailView.textContent = "Loading event…";
+  try {
+    const metaRes = await fetchSqlRaw(
+      `SELECT json_object('seq', seq, 'turn', turn, 'kind', kind, 'name', name, 'ok', ok, 'tlen', length(text), 'plen', length(payload_json)) FROM events WHERE seq = ${seq}`,
+    );
+    const meta = parseJsonLines(metaRes.text)[0];
+    if (!meta) {
+      ui.exploreDetailView.textContent = `Event #${seq} not found.`;
+      return;
+    }
+    const [fullText, fullPayload] = await Promise.all([
+      meta.tlen ? fetchFullEventField(seq, "text") : Promise.resolve(""),
+      meta.plen ? fetchFullEventField(seq, "payload_json") : Promise.resolve(""),
+    ]);
+    const label = meta.name ? `${meta.kind}/${meta.name}` : meta.kind;
+    const status = meta.ok === null ? "" : meta.ok ? " · ok" : " · FAILED";
+    ui.exploreDetailTitle.replaceChildren(
+      el("b", "", `t${meta.turn} #${meta.seq}`),
+      document.createTextNode(`${label}${status}`),
+    );
+    const parts = [];
+    if (fullText) parts.push(`--- text (${meta.tlen.toLocaleString()} ch) ---\n${fullText}`);
+    if (fullPayload) {
+      let pretty = fullPayload;
+      try {
+        pretty = JSON.stringify(JSON.parse(fullPayload), null, 2);
+      } catch {
+        // keep raw if truncated past 16KB
+      }
+      parts.push(`--- payload_json (${meta.plen.toLocaleString()} ch) ---\n${pretty}`);
+    }
+    ui.exploreDetailView.textContent = parts.join("\n\n") || "(empty event)";
+  } catch (err) {
+    ui.exploreDetailView.textContent = `Couldn't load event #${seq} (${err.message || "error"}).`;
+  }
+}
+
+function appendHighlightedSnippet(parent, text) {
+  const parts = text.split(/(«[^»]*»)/g);
+  for (const part of parts) {
+    if (part.startsWith("«") && part.endsWith("»")) {
+      parent.append(el("mark", "", part.slice(1, -1)));
+    } else if (part) {
+      parent.append(document.createTextNode(part));
+    }
+  }
+}
+
+async function runFtsSearch() {
+  const q = ui.searchInput.value.trim();
+  if (!q) return;
+  const scope = ui.searchScope.value || "all";
+  ui.exploreResults.replaceChildren(el("p", "empty", `Searching "${q}"…`));
+  try {
+    const response = await fetch(`/memory/search?q=${encodeURIComponent(q)}&scope=${encodeURIComponent(scope)}`);
+    const text = await response.text();
+    if (!response.ok && response.status !== 400) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok || text.startsWith("No matches")) {
+      ui.exploreResults.replaceChildren(el("p", "empty", text));
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    let section = "";
+    for (const raw of text.split("\n")) {
+      const line = raw.trim();
+      if (!line) continue;
+      if (line.startsWith("--- ") && line.endsWith(" ---")) {
+        section = line.slice(4, -4);
+        frag.append(el("div", "srch-head", section));
+        continue;
+      }
+      if (line.startsWith("(") && line.endsWith(")")) {
+        frag.append(el("div", "sql-footer", line));
+        continue;
+      }
+      const sep = line.indexOf(": ");
+      const meta = sep > 0 ? line.slice(0, sep) : line;
+      const snip = sep > 0 ? line.slice(sep + 2) : "";
+      const card = el("button", "srch-item");
+      card.type = "button";
+      card.append(el("span", "srch-item__meta", meta));
+      const snipNode = el("span", "srch-item__snip");
+      appendHighlightedSnippet(snipNode, snip);
+      card.append(snipNode);
+
+      const seqMatch = meta.match(/^seq=(\d+)/);
+      const epMatch = meta.match(/^episode #(\d+)/);
+      const noteMatch = meta.match(/^\[(?:L0-PIN|L1|REMOVED)\]\s+(\S+)/);
+      if (seqMatch) {
+        card.addEventListener("click", () => openEventDetail(Number(seqMatch[1])));
+      } else if (epMatch) {
+        card.addEventListener("click", () => {
+          setMemoryTab("episodes");
+          openEpisode(Number(epMatch[1]));
+        });
+      } else if (noteMatch) {
+        card.addEventListener("click", () => {
+          setMemoryTab("notes");
+          run.memory.followModel = false;
+          openMemory(noteMatch[1], "FROM SEARCH");
+        });
+      }
+      frag.append(card);
+    }
+    ui.exploreResults.replaceChildren(frag);
+  } catch (err) {
+    ui.exploreResults.replaceChildren(el("p", "empty", `Search failed (${err.message || "unavailable"}).`));
+  }
+}
+
+ui.exploreBarSearch.addEventListener("submit", (event) => {
   event.preventDefault();
-  const value = ui.exploreInput.value.trim();
-  if (!value) return;
-  if (run.memory.exploreMode === "sql") {
-    runExplore(`/memory/query?sql=${encodeURIComponent(value)}`, "SQL query");
-  } else {
-    runExplore(`/memory/search?q=${encodeURIComponent(value)}`, `FTS5 "${value}"`);
+  runFtsSearch();
+});
+
+function renderSqlTable(text) {
+  const lines = text.split("\n");
+  if (lines.length < 2 || !/^-+$/.test(lines[1].trim())) {
+    ui.exploreResults.replaceChildren(el("pre", "sql-pre", text));
+    return;
+  }
+  const cols = lines[0].split(" | ");
+  const dataLines = [];
+  let footer = "";
+  for (let i = 2; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    if (i === lines.length - 1 && line.startsWith("(") && line.endsWith(")")) {
+      footer = line;
+    } else {
+      dataLines.push(line);
+    }
+  }
+  const wrap = el("div", "sql-table-wrap");
+  const table = el("table", "sql-table");
+  const thead = el("thead");
+  const headRow = el("tr");
+  for (const col of cols) headRow.append(el("th", "", col));
+  thead.append(headRow);
+  const tbody = el("tbody");
+  for (const line of dataLines) {
+    const vals = line.split(" | ");
+    const tr = el("tr");
+    cols.forEach((col, idx) => {
+      const val = vals[idx] ?? "";
+      const td = el("td");
+      td.title = val;
+      if ((col === "seq" || col === "event_seq") && /^\d+$/.test(val.trim())) {
+        const btn = el("button", "sql-seq-btn", val.trim());
+        btn.type = "button";
+        btn.title = `Inspect event #${val.trim()}`;
+        btn.addEventListener("click", () => openEventDetail(Number(val.trim())));
+        td.append(btn);
+      } else {
+        td.textContent = val;
+      }
+      tr.append(td);
+    });
+    tbody.append(tr);
+  }
+  table.append(thead, tbody);
+  wrap.append(table);
+  if (footer) wrap.append(el("div", "sql-footer", footer));
+  ui.exploreResults.replaceChildren(wrap);
+}
+
+async function runSqlQuery() {
+  const sql = ui.sqlInput.value.trim();
+  if (!sql) return;
+  ui.exploreResults.replaceChildren(el("p", "empty", "Running SQL…"));
+  try {
+    const res = await fetchSqlRaw(sql);
+    if (!res.ok && res.status !== 400) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      ui.exploreResults.replaceChildren(el("pre", "sql-pre", res.text));
+      return;
+    }
+    renderSqlTable(res.text);
+  } catch (err) {
+    ui.exploreResults.replaceChildren(el("p", "empty", `Query failed (${err.message || "unavailable"}).`));
+  }
+}
+
+ui.exploreBarSql.addEventListener("submit", (event) => {
+  event.preventDefault();
+  runSqlQuery();
+});
+ui.sqlInput.addEventListener("keydown", (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+    event.preventDefault();
+    runSqlQuery();
   }
 });
 
-const EXPLORE_PRESETS = {
-  recent: "SELECT seq, turn, kind, name, ok, substr(text, 1, 90) AS preview FROM events ORDER BY seq DESC LIMIT 20",
-  tools: "SELECT name, COUNT(*) AS calls, SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) AS failed FROM events WHERE kind = 'tool' GROUP BY name ORDER BY calls DESC",
+const SQL_PRESETS = {
+  mem_tools:
+    "SELECT seq, turn, name, ok, substr(json_extract(payload_json,'$.args'), 1, 100) AS args " +
+    "FROM events WHERE kind='tool' AND (name LIKE 'memory_%' OR name LIKE 'note_%' OR name='subagent') " +
+    "ORDER BY seq DESC LIMIT 40",
+  locations:
+    "SELECT json_extract(payload_json,'$.state.location') AS location, COUNT(*) AS turns, " +
+    "MIN(turn) AS first_t, MAX(turn) AS last_t FROM events WHERE kind='observation' AND location IS NOT NULL " +
+    "GROUP BY location ORDER BY last_t DESC",
+  failures:
+    "SELECT seq, turn, name, substr(text, 1, 110) AS error FROM events WHERE kind='tool' AND ok=0 ORDER BY seq DESC LIMIT 30",
+  notes:
+    "SELECT key, pinned, created_turn, updated_turn, deleted_turn, source_seqs, length(content) AS chars FROM notes ORDER BY updated_turn DESC",
 };
 
-for (const chip of document.querySelectorAll(".explore__chip")) {
-  chip.addEventListener("click", () => {
+for (const chip of ui.exploreBarSql.querySelectorAll(".explore__chip")) {
+  chip.addEventListener("click", async () => {
     const preset = chip.dataset.preset;
-    if (preset === "describe") {
-      runExplore("/memory/describe", "Schema");
-    } else if (EXPLORE_PRESETS[preset]) {
-      setExploreMode("sql");
-      ui.exploreInput.value = EXPLORE_PRESETS[preset];
-      runExplore(`/memory/query?sql=${encodeURIComponent(EXPLORE_PRESETS[preset])}`, chip.textContent);
+    if (preset === "schema") {
+      ui.exploreResults.replaceChildren(el("p", "empty", "Loading schema…"));
+      try {
+        const resp = await fetch("/memory/describe");
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        ui.exploreResults.replaceChildren(el("pre", "sql-pre", await resp.text()));
+      } catch (err) {
+        ui.exploreResults.replaceChildren(el("p", "empty", `Couldn't load schema (${err.message || "error"}).`));
+      }
+      return;
+    }
+    if (SQL_PRESETS[preset]) {
+      ui.sqlInput.value = SQL_PRESETS[preset];
+      runSqlQuery();
     }
   });
 }
+
+ui.exploreRefresh.addEventListener("click", () => {
+  if (run.memory.exploreMode === "stream") loadEventStream();
+  else if (run.memory.exploreMode === "search") runFtsSearch();
+  else if (run.memory.exploreMode === "sql") runSqlQuery();
+});
+
 setInterval(() => renderMemory(), 10_000);
 
 function noteMemoryActivity(event) {
@@ -982,6 +1382,7 @@ async function openMemory(key, reason) {
     if (button.dataset.path === key) button.setAttribute("aria-current", "true");
   }
   ui.memoryReader.hidden = false;
+  ui.panelNotes.dataset.readerOpen = "true";
   ui.memoryCurrent.replaceChildren(el("b", "", reason), document.createTextNode(key));
   ui.memoryFollow.hidden = run.memory.followModel;
   try {
