@@ -243,6 +243,12 @@ class CopilotAgent(BaseAgent):
             tools=self._sdk_tools(factory, helper),
             reasoning_effort=self.config.reasoning_effort,
         )
+        if not helper:
+            options["infinite_sessions"] = {
+                "enabled": True,
+                "background_compaction_threshold": self.config.background_compaction_threshold,
+                "buffer_exhaustion_threshold": self.config.buffer_exhaustion_threshold,
+            }
         if pre_tool_hook:
             options["hooks"] = {"on_pre_tool_use": pre_tool_hook}
         return options

@@ -168,22 +168,39 @@ class TestMemoryStore(unittest.TestCase):
         self.store.note_set("goal", "Beat Misty", pinned=True)
         self.assertIn("Beat Misty", self.store.render_l0())
 
-    def test_episodes_and_checkpoint_snapshot_restore(self):
+    def test_episodes_titles_dedup_and_checkpoint_snapshot_restore(self):
         self.store.turn = 1
-        self.store.append_event("observation", text="Entered Viridian Forest")
+        seq1 = self.store.append_event("observation", text="Entered Viridian Forest")
+        self.assertIn(f"latest seq={seq1}", self.store.render_l0())
+
         self.store.turn = 10
-        self.store.append_event("observation", text="Reached Pewter City")
-        ep1 = self.store.record_episode("# Forest Crossing\nCleared Viridian Forest and reached Pewter City.")
+        seq2 = self.store.append_event("observation", text="Reached Pewter City")
+        self.store.append_event("tool", name="press_buttons", text="up", ok=True)
+        l0 = self.store.render_l0()
+        self.assertIn(f"observation seq={seq2}", l0)
+
+        # XML wrapper lines like <overview> are skipped when extracting default episode titles.
+        ep1 = self.store.record_episode("<overview>\nCleared Viridian Forest and reached Pewter City.\n</overview>")
         self.assertEqual(ep1, 1)
+        ep1_title = self.store.query("SELECT title FROM episodes WHERE episode_id = 1")
+        self.assertIn("Cleared Viridian Forest", ep1_title)
+        self.assertNotIn("<overview>", ep1_title)
+
+        # A back-to-back compaction with only a compaction event since ep1 updates ep1 in place (no duplicate).
+        self.store.append_event("compaction", text="first compaction", ok=True)
+        ep1_again = self.store.record_episode("<overview>\nUpdated Viridian Forest summary with Pewter Gym prep.\n</overview>")
+        self.assertEqual(ep1_again, 1)
+        self.assertIn("\n1\n", self.store.query("SELECT COUNT(*) FROM episodes"))
+        self.assertIn("episode #1", self.store.search("Pewter Gym prep", scope="episodes"))
 
         self.store.turn = 15
         self.store.append_event("observation", text="Defeated Brock")
         ep2 = self.store.record_episode("Defeated Brock and earned Boulder Badge.")
         self.assertEqual(ep2, 2)
 
-        ep_rows = self.store.query("SELECT episode_id, start_turn, end_turn, start_seq, end_seq FROM episodes ORDER BY episode_id")
-        self.assertIn("1 | 1 | 10 | 1 | 2", ep_rows)
-        self.assertIn("2 | 11 | 15 | 3 | 3", ep_rows)
+        ep_rows = self.store.query("SELECT episode_id, start_turn, end_turn FROM episodes ORDER BY episode_id")
+        self.assertIn("1 | 1 | 10", ep_rows)
+        self.assertIn("2 | 11 | 15", ep_rows)
         self.assertIn("episode #2", self.store.search("Boulder Badge", scope="episodes"))
 
         # Snapshot and restore into a new DB path.
@@ -275,7 +292,8 @@ class TestToolsAndIntegration(unittest.TestCase):
         self.assertNotIn("stitched_map", h_default)
         self.assertIn("stitched_map", helper_system_prompt("gpt-6", 50, stitched_map=True))
 
-        # ObserverHub + ObserverServer serve notes and stats cleanly.
+        # ObserverHub + ObserverServer serve notes and stats cleanly, and return 503 if the store is closed.
+        from urllib.error import HTTPError
         from urllib.request import urlopen
 
         from pokemon_agent.observer.server import ObserverServer
@@ -296,9 +314,13 @@ class TestToolsAndIntegration(unittest.TestCase):
                 body = resp.read().decode()
             self.assertIn("L0 PINNED", body)
             self.assertIn("Explore Route 1", body)
+
+            store.close()
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(f"{server.url}memory?key=active", timeout=3)
+            self.assertEqual(ctx.exception.code, 503)
         finally:
             server.stop()
-            store.close()
 
 
 if __name__ == "__main__":

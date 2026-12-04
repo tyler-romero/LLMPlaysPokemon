@@ -103,6 +103,16 @@ CREATE TRIGGER IF NOT EXISTS episodes_ai AFTER INSERT ON episodes BEGIN
     INSERT INTO episodes_fts(rowid, title, summary)
     VALUES (new.episode_id, new.title, new.summary);
 END;
+CREATE TRIGGER IF NOT EXISTS episodes_ad AFTER DELETE ON episodes BEGIN
+    INSERT INTO episodes_fts(episodes_fts, rowid, title, summary)
+    VALUES('delete', old.episode_id, old.title, old.summary);
+END;
+CREATE TRIGGER IF NOT EXISTS episodes_au AFTER UPDATE ON episodes BEGIN
+    INSERT INTO episodes_fts(episodes_fts, rowid, title, summary)
+    VALUES('delete', old.episode_id, old.title, old.summary);
+    INSERT INTO episodes_fts(rowid, title, summary)
+    VALUES (new.episode_id, new.title, new.summary);
+END;
 
 CREATE TABLE IF NOT EXISTS notes (
     key          TEXT PRIMARY KEY,
@@ -164,6 +174,24 @@ def _json_dumps(value: Any) -> str:
 def _one_line(text: str, limit: int = 120) -> str:
     flat = " ".join(text.split())
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+_XML_TAG_ONLY = re.compile(r"^</?[A-Za-z_][A-Za-z0-9_.-]*(?:\s+[^>]*)?/?>$")
+_INLINE_XML_TAGS = re.compile(r"</?[A-Za-z_][A-Za-z0-9_.-]*(?:\s+[^>]*)?/?>")
+
+
+def _extract_episode_title(summary: str, fallback: str) -> str:
+    """Pick the first meaningful prose line from a summary, skipping bare XML tags and rules."""
+    for raw in summary.splitlines():
+        line = raw.strip()
+        if not line or _XML_TAG_ONLY.match(line):
+            continue
+        cleaned = _INLINE_XML_TAGS.sub("", line).strip()
+        cleaned = re.sub(r"^(?:#+\s*|[-*•]\s*)", "", cleaned).strip()
+        if not cleaned or set(cleaned) <= {"-", "=", "_", "*"}:
+            continue
+        return _one_line(cleaned, 80)
+    return fallback
 
 
 def _fallback_fts_query(raw: str) -> str:
@@ -357,28 +385,50 @@ class MemoryStore:
         end_turn: int | None = None,
         ts: float | None = None,
     ) -> int:
-        """Record an L1 episode spanning from the previous episode's end up to the latest L2 event."""
+        """Record an L1 episode spanning from the previous episode's end up to the latest L2 event.
+
+        If a compaction fires back-to-back with no new non-compaction events since the previous episode (e.g.
+        automatic + manual compaction on the same turn), the latest episode is updated in place instead of creating
+        a 1-event duplicate.
+        """
         ep_ts = time.time() if ts is None else float(ts)
         summary_text = (summary or "").strip()
         with self._lock:
             prev = self._conn.execute(
-                "SELECT end_turn, end_seq FROM episodes ORDER BY episode_id DESC LIMIT 1"
+                "SELECT episode_id, start_turn, end_turn, start_seq, end_seq FROM episodes "
+                "ORDER BY episode_id DESC LIMIT 1"
             ).fetchone()
             bounds = self._conn.execute("SELECT MIN(seq), MAX(seq), MIN(turn), MAX(turn) FROM events").fetchone()
             min_seq, max_seq, min_turn, max_turn = bounds
+            ep_end_turn = end_turn if end_turn is not None else (max_turn if max_turn is not None else self.turn)
+
+            if prev is not None:
+                new_work = self._conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE seq > ? AND kind != 'compaction'",
+                    (prev["end_seq"],),
+                ).fetchone()[0]
+                if new_work == 0:
+                    ep_start_turn = prev["start_turn"]
+                    ep_end_seq = max_seq if max_seq is not None else prev["end_seq"]
+                    ep_title = title or _extract_episode_title(summary_text, f"Turns {ep_start_turn}-{ep_end_turn}")
+                    self._conn.execute(
+                        "UPDATE episodes SET end_turn = ?, end_seq = ?, ts = ?, title = ?, summary = ? "
+                        "WHERE episode_id = ?",
+                        (max(prev["end_turn"], ep_end_turn), ep_end_seq, ep_ts, ep_title, summary_text, prev["episode_id"]),
+                    )
+                    self._conn.commit()
+                    return int(prev["episode_id"])
+
             start_seq = (prev["end_seq"] + 1) if prev else (min_seq or 0)
             end_seq = max_seq or start_seq
             start_turn = (prev["end_turn"] + 1) if prev else (min_turn or 1)
-            ep_end_turn = end_turn if end_turn is not None else (max_turn if max_turn is not None else self.turn)
             if start_turn > ep_end_turn:
                 start_turn = ep_end_turn
-            if not title:
-                first_line = next((ln.strip().lstrip("# ").strip() for ln in summary_text.splitlines() if ln.strip()), "")
-                title = _one_line(first_line, 80) or f"Turns {start_turn}-{ep_end_turn}"
+            ep_title = title or _extract_episode_title(summary_text, f"Turns {start_turn}-{ep_end_turn}")
             cur = self._conn.execute(
                 "INSERT INTO episodes(start_turn, end_turn, start_seq, end_seq, ts, title, summary) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (start_turn, ep_end_turn, start_seq, end_seq, ep_ts, title, summary_text),
+                (start_turn, ep_end_turn, start_seq, end_seq, ep_ts, ep_title, summary_text),
             )
             self._conn.commit()
             return int(cur.lastrowid)
@@ -499,7 +549,10 @@ class MemoryStore:
                 "WHERE pinned = 1 AND deleted_turn IS NULL ORDER BY key"
             ).fetchall()
             event_stats = self._conn.execute(
-                "SELECT COUNT(*), MIN(turn), MAX(turn) FROM events"
+                "SELECT COUNT(*), MIN(turn), MAX(turn), MAX(seq) FROM events"
+            ).fetchone()
+            obs_row = self._conn.execute(
+                "SELECT seq FROM events WHERE kind = 'observation' ORDER BY seq DESC LIMIT 1"
             ).fetchone()
             l1_notes = self._conn.execute(
                 "SELECT COUNT(*) FROM notes WHERE pinned = 0 AND deleted_turn IS NULL"
@@ -517,8 +570,17 @@ class MemoryStore:
                 lines.append(f"[{row['key']}] (turn {row['updated_turn']}{refs})")
                 lines.append(row["content"])
 
-        ev_count, min_t, max_t = event_stats
-        span = f"turns {min_t}-{max_t}" if ev_count else "empty"
+        ev_count, min_t, max_t, max_seq = event_stats
+        if ev_count:
+            obs_seq = obs_row[0] if obs_row else None
+            seq_info = (
+                f"latest seq={max_seq}"
+                if obs_seq is None or obs_seq == max_seq
+                else f"latest seq={max_seq}, observation seq={obs_seq}"
+            )
+            span = f"turns {min_t}-{max_t}, {seq_info}"
+        else:
+            span = "empty"
         lines.append(
             f"Memory store index: {ev_count:,} events ({span}), {l1_notes} unpinned notes, {episodes} episodes. "
             "Query with memory_describe / memory_search / memory_query."

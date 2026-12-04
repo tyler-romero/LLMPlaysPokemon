@@ -299,8 +299,9 @@ class BaseAgent(ABC):
         if self.save_every and steps_completed % self.save_every == 0 and steps_completed > 0:
             self.save_state()
 
-    def stop(self):
-        """Stop the agent and close the memory database."""
+    def stop(self, *, close_memory: bool = True):
+        """Stop the agent and optionally close the memory database (keep open while an observer still serves it)."""
         self.running = False
         self.emulator.stop()
-        self.memory.close()
+        if close_memory:
+            self.memory.close()

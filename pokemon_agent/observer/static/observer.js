@@ -808,6 +808,7 @@ async function openMemory(key, reason) {
   ui.memoryFollow.hidden = run.memory.followModel;
   try {
     const response = await fetch(`/memory?key=${encodeURIComponent(key)}`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const text = await response.text();
     if (text !== ui.memoryView.textContent || changed) {
       ui.memoryView.textContent = text;

@@ -61,7 +61,16 @@ def _make_handler(hub: ObserverHub, memory: MemoryStore):
             self._send(HTTPStatus.OK, target.read_bytes(), content_type)
 
         def _memory_note(self, key: str):
-            text = memory.render_note_for_observer(key)
+            try:
+                text = memory.render_note_for_observer(key)
+            except Exception as e:
+                logger.warning(f"Failed to read note {key!r} for observer: {e}")
+                self._send(
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                    b"Memory store is unavailable.",
+                    "text/plain; charset=utf-8",
+                )
+                return
             self._send(HTTPStatus.OK, text.encode(), "text/plain; charset=utf-8")
 
         def _stream_events(self):

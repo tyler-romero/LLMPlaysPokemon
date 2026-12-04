@@ -186,10 +186,14 @@ def main():
         logger.error(f"Error running agent: {e}")
     finally:
         logger.info("Stopping agent")
-        agent.stop()
-        if server:
-            _keep_observer_open(server)
-        observer.close()
+        agent.stop(close_memory=not server)
+        try:
+            if server:
+                _keep_observer_open(server)
+        finally:
+            if server:
+                agent.memory.close()
+            observer.close()
 
 
 def _effective_model(args: argparse.Namespace) -> str | None:
