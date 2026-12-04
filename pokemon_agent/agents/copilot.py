@@ -1,7 +1,8 @@
-"""Agent built on the GitHub Copilot SDK, which runs the model/tool loop and compacts context on its own."""
+"""Agent built on the GitHub Copilot SDK with clean session rotation (non-cumulative L1 episodes + L0/L2 memory)."""
 
 import asyncio
 import inspect
+import json
 import logging
 import re
 import time
@@ -27,12 +28,13 @@ from pokemon_agent.agents.copilot_config import CopilotAgentConfig
 from pokemon_agent.game.observation import GameObservation
 from pokemon_agent.agents.prompts import (
     AFTER_FAILURE_REFUSAL,
-    AFTER_GAME_ACTION_REFUSAL,
-    GAME_ACTION_NOT_LAST_REFUSAL,
+    EPISODE_SUMMARY_INSTRUCTIONS,
     HELPER_ANSWER_TEMPLATE,
     HELPER_TASK_PREFIX,
+    MULTIPLE_GAME_ACTIONS_REFUSAL,
     OBJECTIVE_DUE_PREFIX,
     RESUME_STEP_PREFIX,
+    ROTATED_STEP_PREFIX,
     START_STEP_PREFIX,
     STEP_PREFIX,
     helper_system_prompt,
@@ -59,12 +61,12 @@ READ_TOOLS = {
 
 CANCELLED_REFUSAL = "Not run: the response it was part of timed out and was cancelled."
 READ_BEFORE_ACTION_REFUSAL = (
-    "Not run: you called {reads} earlier in this response, and you need to read those results before choosing your "
+    "Not run: you called {reads} in the same response, and you need to read those results before choosing your "
     "game action. Read them, then call your game action in a new response."
 )
 OBJECTIVE_DENIAL = (
-    "Not run: this turn you must call 'objective' to state your current goal and plan before your game action. Call "
-    "it (earlier in the same response is fine), then your game action."
+    "Not run: this turn you must call 'objective' to state your current goal and plan (in the same response or an "
+    "earlier one) before your game action runs."
 )
 
 HELPER_BUDGET_DENIAL = "Not run: you have used all your tool calls. Answer now with what you have found."
@@ -117,9 +119,11 @@ class CopilotAgent(BaseAgent):
         super().__init__(rom_path, **kwargs)
         self.config = config
         self.system_prompt = system_prompt(config.model, stitched_map=self.stitched_map)
-        # In a durable run, the SDK's session lives inside the run folder under a stable ID so it can be resumed.
+        # In a durable run, the SDK's session lives inside the run folder under a generation-suffixed ID so each
+        # rotation starts a clean session without carrying a cumulative prose summary.
         self.copilot_home = self.run_store.root / "copilot-sdk" if self.run_store else Path(config.copilot_home)
-        self.session_id = self.run_store.run_id if self.run_store else None
+        self._session_generation = 0
+        self.session_id = self._current_session_id()
         self.resume_session = False
 
         helper_tools = [*HELPER_TOOL_NAMES, *(["stitched_map"] if self.stitched_map else [])]
@@ -244,11 +248,9 @@ class CopilotAgent(BaseAgent):
             reasoning_effort=self.config.reasoning_effort,
         )
         if not helper:
-            options["infinite_sessions"] = {
-                "enabled": True,
-                "background_compaction_threshold": self.config.background_compaction_threshold,
-                "buffer_exhaustion_threshold": self.config.buffer_exhaustion_threshold,
-            }
+            # Disable SDK-managed cumulative compaction; we rotate cleanly to a fresh session after archiving an
+            # L1-only non-cumulative episode summary (Option B).
+            options["infinite_sessions"] = {"enabled": False}
         if pre_tool_hook:
             options["hooks"] = {"on_pre_tool_use": pre_tool_hook}
         return options
@@ -267,24 +269,25 @@ class CopilotAgent(BaseAgent):
         return prompt, attachments
 
     def _refusal(self, batch: _Batch, call_id: str, name: str) -> str | None:
-        """Why a call in `batch` must not run, or None. Calls run in the order listed, so everything listed before this
-        one has already run."""
+        """Why a call in `batch` must not run, or None.
+
+        Bookkeeping tools (notes, objective, compaction) may appear in any order alongside a single game action.
+        At most one game action is allowed per response, and a game action cannot share a response with read tools.
+        """
         if call_id in self._cancelled_calls:
             return CANCELLED_REFUSAL
+        if batch.failed:
+            return AFTER_FAILURE_REFUSAL.format(failed=batch.failed)
         ids = [listed_id for listed_id, _ in batch.calls]
-        if call_id in ids:  # (a call missing from the list can't be placed in it, so only the objective rule applies)
-            position = ids.index(call_id)
-            earlier = [listed for _, listed in batch.calls[:position]]
-            if any(listed in self._game_actions for listed in earlier):
-                return AFTER_GAME_ACTION_REFUSAL
-            if batch.failed:
-                return AFTER_FAILURE_REFUSAL.format(failed=batch.failed)
-            if name in self._game_actions and position != len(ids) - 1:
-                return GAME_ACTION_NOT_LAST_REFUSAL
-            if name in self._game_actions and (reads := sorted({n for n in earlier if n in READ_TOOLS})):
+        names = [listed for _, listed in batch.calls]
+        if call_id in ids and name in self._game_actions:
+            if sum(1 for n in names if n in self._game_actions) > 1:
+                return MULTIPLE_GAME_ACTIONS_REFUSAL
+            if reads := sorted({n for n in names if n in READ_TOOLS}):
                 return READ_BEFORE_ACTION_REFUSAL.format(reads=", ".join(f"'{read}'" for read in reads))
         if name in self._game_actions and self._objective_due() and not self._objective_set:
-            return OBJECTIVE_DENIAL
+            if "objective" not in names:
+                return OBJECTIVE_DENIAL
         return None
 
     def _refuse(self, name: str, args, reason: str) -> ToolResult:
@@ -361,74 +364,80 @@ class CopilotAgent(BaseAgent):
                 logger.info(f"Agent response usage: input={usage.input_tokens} output={usage.output_tokens}")
                 self.emit("usage", input=usage.input_tokens, output=usage.output_tokens)
             case SessionCompactionCompleteData() as compaction:
-                logger.info(f"[Agent] Context compacted: success={compaction.success}")
-                summary_text = (compaction.summary_content or "").strip()
-                if compaction.success and not helper:
-                    ep_id = self.memory.record_episode(summary_text, end_turn=self.steps_completed + 1)
-                    self.memory.append_event(
-                        "compaction",
-                        text=summary_text,
-                        payload={
-                            "episode_id": ep_id,
-                            "pre_tokens": compaction.pre_compaction_tokens,
-                            "post_tokens": compaction.post_compaction_tokens,
-                        },
-                        ok=True,
-                    )
-                    self.publish_memory()
-                self.emit(
-                    "summary",
-                    text=summary_text,
-                    before=compaction.pre_compaction_tokens,
-                    after=compaction.post_compaction_tokens,
-                )
+                # Manual compact() is invoked by _rotate_session(), which records the L1 episode and emits "summary".
+                logger.info(f"[Agent] Segment summarized for rotation: success={compaction.success}")
             case SessionWarningData(message=message):
                 logger.warning(f"[Copilot] {message}")
             case SessionErrorData(message=message):
                 logger.error(f"[Copilot] {message}")
 
-    # ----- durable conversation -----------------------------------------------------------------------------------
+    # ----- durable conversation & clean session rotation ----------------------------------------------------------
+
+    def _current_session_id(self) -> str | None:
+        if not self.run_store:
+            return None
+        return (
+            self.run_store.run_id
+            if self._session_generation == 0
+            else f"{self.run_store.run_id}-s{self._session_generation}"
+        )
 
     def _session_dir(self) -> Path:
         return self.copilot_home / "session-state" / str(self.session_id)
 
     def write_agent_state(self, directory: Path):
+        (directory / "rotation.json").write_text(
+            json.dumps({"session_generation": self._session_generation}, indent=2)
+        )
         if self.session_id and self._session_dir().is_dir():
             copy_tree(self._session_dir(), directory / "copilot-session", ignore_patterns=SESSION_RUNTIME_FILES)
 
     def restore_agent_state(self, directory: Path):
+        rotation_file = directory / "rotation.json"
+        if rotation_file.is_file():
+            self._session_generation = int(json.loads(rotation_file.read_text()).get("session_generation", 0))
+            self.session_id = self._current_session_id()
         snapshot = directory / "copilot-session"
         if not snapshot.is_dir():
             logger.warning("Checkpoint has no Copilot session; starting a new conversation")
             return
         copy_tree(snapshot, self._session_dir(), ignore_patterns=SESSION_RUNTIME_FILES)
         self.resume_session = True
-        logger.info(f"Restored Copilot session {self.session_id}")
+        logger.info(f"Restored Copilot session {self.session_id} (generation {self._session_generation})")
+
+    async def _open_session(self, client: CopilotClient, *, resume: bool):
+        options = self._session_options(self.system_prompt, self.tool_factory)
+        session = (
+            await client.resume_session(self.session_id, **options)
+            if resume
+            else await client.create_session(session_id=self.session_id, **options)
+        )
+        session.on(self._log_event)
+        return session
 
     async def _run_async(self, num_steps: int):
         asyncio.get_running_loop().set_exception_handler(_quiet_unknown_event_errors)
 
-        session_options = self._session_options(self.system_prompt, self.tool_factory)
         async with CopilotClient(mode="empty", base_directory=str(self.copilot_home)) as client:
             self._client = client
-            if self.resume_session:
-                open_session = client.resume_session(self.session_id, **session_options)
-                prefix_content = RESUME_STEP_PREFIX
-            else:
-                open_session = client.create_session(session_id=self.session_id, **session_options)
-                prefix_content = START_STEP_PREFIX
-            async with await open_session as session:
-                session.on(self._log_event)
+            prefix_content = RESUME_STEP_PREFIX if self.resume_session else START_STEP_PREFIX
+            session = await self._open_session(client, resume=self.resume_session)
+            self.resume_session = False
+            try:
                 while self.running and self.steps_completed < num_steps:
                     self._objective_set = False
                     if self._objective_due():
                         prefix_content = f"{OBJECTIVE_DUE_PREFIX}\n{prefix_content}"
                     await self._send_step(session, prefix_content)
-                    if self._compaction_request is not None:
-                        await self._compact(session)
                     self.steps_completed += 1
+                    rotated = False
+                    if self._compaction_request is not None or await self._should_rotate(session):
+                        session = await self._rotate_session(client, session)
+                        rotated = True
                     self._on_step_complete(self.steps_completed, num_steps)
-                    prefix_content = STEP_PREFIX
+                    prefix_content = ROTATED_STEP_PREFIX if rotated else STEP_PREFIX
+            finally:
+                await session.disconnect()
 
     # ----- helper (the subagent tool) ---------------------------------------------------------------------------------
 
@@ -496,35 +505,84 @@ class CopilotAgent(BaseAgent):
                 self.emit("notice", text=f"Model request failed; retrying step {step} in {wait:.0f}s")
                 await asyncio.sleep(wait)
 
-    async def _context_note(self, session) -> str:
-        """How full the model's context is, and how close it is to being condensed automatically ("" if unknown)."""
+    async def _get_context_info(self, session):
         try:
             request = MetadataContextInfoRequest(output_token_limit=0, prompt_token_limit=0)
-            info = (await session.rpc.metadata.context_info(request)).context_info
+            return (await session.rpc.metadata.context_info(request)).context_info
         except Exception as e:
             logger.warning(f"Couldn't read the context size: {e}")
-            return ""
+            return None
+
+    async def _should_rotate(self, session) -> bool:
+        """Whether the session reached `context_rotation_threshold` and should rotate to a fresh window."""
+        info = await self._get_context_info(session)
+        if info is None or not info.limit:
+            return False
+        threshold = int(info.limit * self.config.context_rotation_threshold)
+        return info.total_tokens >= threshold
+
+    async def _context_note(self, session) -> str:
+        """How full the model's context is, and when it will automatically rotate to a fresh session."""
+        info = await self._get_context_info(session)
         if info is None or not info.limit:
             return ""
-        used, threshold = info.total_tokens, info.compaction_threshold
+        used = info.total_tokens
+        ratio = self.config.context_rotation_threshold
+        threshold = int(info.limit * ratio)
         note = (
-            f"Model context usage: {used:,} of {info.limit:,} tokens ({used / info.limit:.0%}). Your conversation is "
-            f"condensed automatically after {threshold:,} tokens ({threshold / info.limit:.0%}), "
+            f"Model context usage: {used:,} of {info.limit:,} tokens ({used / info.limit:.0%}). Your session rotates "
+            f"to a fresh window at {threshold:,} tokens ({ratio:.0%}; L1 chapter summary archived, only L0 pinned notes "
+            "carry over), "
         )
         if used >= threshold:
-            return note + "which it has passed, so it will be condensed soon."
+            return note + "which it has reached, so it will rotate after this turn."
         return note + f"{threshold - used:,} tokens from now."
 
-    async def _compact(self, session):
-        """Condense the conversation now, as the model asked with 'trigger_compaction'."""
-        instructions, self._compaction_request = self._compaction_request or None, None
-        logger.info(f"[Agent] Condensing the conversation, as the model asked (instructions: {instructions!r})")
+    async def _rotate_session(self, client: CopilotClient, session):
+        """Archive a non-cumulative L1 episode summary from the ending session, discard it, and open a fresh one."""
+        extra, self._compaction_request = self._compaction_request or None, None
+        instructions = (
+            f"{EPISODE_SUMMARY_INSTRUCTIONS}\n\nAdditional focus: {extra}" if extra else EPISODE_SUMMARY_INSTRUCTIONS
+        )
+        info = await self._get_context_info(session)
+        pre_tokens = info.total_tokens if info else None
+
+        logger.info(
+            f"[Agent] Rotating session (gen {self._session_generation}, pre_tokens={pre_tokens}, extra={extra!r})"
+        )
+        summary_text = ""
         try:
             request = SessionHistoryCompactRequest(custom_instructions=instructions, trigger=Trigger.MANUAL)
-            await session.rpc.history.compact(request, timeout=self.config.turn_timeout_seconds)
+            result = await session.rpc.history.compact(request, timeout=self.config.turn_timeout_seconds)
+            if result and result.success and result.summary_content:
+                summary_text = result.summary_content.strip()
         except Exception as e:
-            logger.warning(f"Requested compaction failed: {e}")
-            self.emit("notice", text=f"Condensing the history failed ({type(e).__name__})")
+            logger.warning(f"Episode summarization before rotation failed ({e}); using deterministic fallback")
+
+        if not summary_text:
+            summary_text = self.memory.build_fallback_episode_summary(end_turn=self.steps_completed)
+
+        ep_id = self.memory.record_episode(summary_text, end_turn=self.steps_completed)
+        self.memory.append_event(
+            "compaction",
+            text=summary_text,
+            payload={
+                "episode_id": ep_id,
+                "session_generation": self._session_generation,
+                "pre_tokens": pre_tokens,
+                "rotated": True,
+            },
+            ok=True,
+        )
+        self.publish_memory()
+        self.emit("summary", text=summary_text, before=pre_tokens, after=0)
+
+        await session.disconnect()
+        self._session_generation += 1
+        self.session_id = self._current_session_id()
+        new_session = await self._open_session(client, resume=False)
+        logger.info(f"[Agent] Opened fresh Copilot session {self.session_id} (generation {self._session_generation})")
+        return new_session
 
     async def _cancel_turn(self, session):
         """Stop a turn that timed out or failed before observing the game again: send_and_wait only stops waiting, so

@@ -44,6 +44,8 @@ class ObserverHub:
         self.run: dict[str, Any] = {}
         self.state: dict[str, Any] = {}
         self.memory_notes: list[dict[str, Any]] = []
+        self.memory_deleted_notes: list[dict[str, Any]] = []
+        self.memory_episodes: list[dict[str, Any]] = []
         self.memory_stats: dict[str, Any] = {}
         self.objective: dict[str, Any] | None = None  # the model's latest objective (long, medium, and short term), with its turn
         self.log: deque[dict] = deque(maxlen=LOG_HISTORY)
@@ -118,6 +120,8 @@ class ObserverHub:
             self.state = data["state"]
         elif kind == "memory":
             self.memory_notes = data.get("notes") or []
+            self.memory_deleted_notes = data.get("deleted_notes") or []
+            self.memory_episodes = data.get("episodes") or []
             self.memory_stats = data.get("stats") or {}
         elif kind == "tool":
             stats = self.tool_stats.setdefault(data["name"], {"calls": 0, "failed": 0, "last": 0})
@@ -157,6 +161,8 @@ class ObserverHub:
                 "run": self.run,
                 "state": self.state,
                 "memoryNotes": self.memory_notes,
+                "memoryDeletedNotes": self.memory_deleted_notes,
+                "memoryEpisodes": self.memory_episodes,
                 "memoryStats": self.memory_stats,
                 "objective": self.objective,
                 "log": list(self.log),

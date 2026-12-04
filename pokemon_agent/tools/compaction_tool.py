@@ -6,20 +6,20 @@ from pokemon_agent.tools.base import Tool, ToolError
 class TriggerCompactionTool(Tool):
     name = "trigger_compaction"
     description = (
-        "Condense your conversation history now instead of waiting for it to happen automatically. It takes effect "
-        "when this turn ends, and your next turn starts from the summary. That summary is also recorded as an L1 "
-        "`episodes` row in the memory database. Your pinned L0 notes stay injected across compaction, and the "
-        "lossless L2 `events` log (including all past screenshots in `assets`) remains fully queryable with "
-        "`memory_search`, `memory_query`, and `memory_view_asset`. Update any L0 pinned notes you want immediately "
-        "in view first. It doesn't end your turn."
+        "Rotate to a fresh conversation window when this turn ends instead of waiting for the automatic threshold. "
+        "Before resetting, a concise non-cumulative chapter summary of this segment is archived in the L1 `episodes` "
+        "table (NOT injected into the fresh window). Your fresh window starts clean with only your L0 pinned notes, "
+        "the L1 index scent, and the live observation—while lossless L2 `events` and `assets` remain fully queryable "
+        "via `memory_search`, `memory_query`, and `memory_view_asset`. Update your L0 pinned notes first with "
+        "anything you want immediately in view next turn. It doesn't end your turn."
     )
     parameters = {
         "type": "object",
         "properties": {
             "custom_instructions": {
                 "type": "string",
-                "description": "What the summary should focus on or must keep, e.g. 'keep the exact results of "
-                "every approach I have tried for my current goal'.",
+                "description": "Optional focus for the L1 episode summary archived before rotating, e.g. "
+                "'highlight the routes tested and which doors remain unexplored'.",
             },
         },
         "additionalProperties": False,
@@ -36,4 +36,4 @@ class TriggerCompactionTool(Tool):
         instructions = (tool_input.get("custom_instructions") or "").strip() or None
         self.on_request(instructions)
         focus = " following your instructions" if instructions else ""
-        return f"Compaction requested: your conversation will be condensed{focus} when this turn ends."
+        return f"Context rotation scheduled: this segment will be archived to L1 episodes{focus} and a fresh window will start when this turn ends."

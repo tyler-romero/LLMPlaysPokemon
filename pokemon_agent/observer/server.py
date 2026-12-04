@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from pokemon_agent.memory.store import MemoryStore
+from pokemon_agent.memory.store import MemoryStore, MemoryStoreError
 from pokemon_agent.observer.hub import ObserverHub
 
 logger = logging.getLogger(__name__)
@@ -34,12 +34,29 @@ def _make_handler(hub: ObserverHub, memory: MemoryStore):
 
         def do_GET(self):
             url = urlparse(self.path)
+            qs = parse_qs(url.query)
             if url.path == "/events":
                 self._stream_events()
             elif url.path == "/memory":
-                qs = parse_qs(url.query)
                 key = (qs.get("key") or qs.get("path") or [""])[0]
-                self._memory_note(key)
+                self._memory_text(lambda: memory.render_note_for_observer(key), f"note {key!r}")
+            elif url.path == "/memory/episode":
+                raw_id = (qs.get("id") or [""])[0]
+                try:
+                    ep_id = int(raw_id)
+                except ValueError:
+                    self._send(HTTPStatus.BAD_REQUEST, b"Invalid episode id.", "text/plain; charset=utf-8")
+                    return
+                self._memory_text(lambda: memory.render_episode_for_observer(ep_id), f"episode {ep_id}")
+            elif url.path == "/memory/describe":
+                self._memory_text(memory.describe, "describe")
+            elif url.path == "/memory/search":
+                q = (qs.get("q") or [""])[0]
+                scope = (qs.get("scope") or ["all"])[0]
+                self._memory_text(lambda: memory.search(q, scope=scope), f"search {q!r}")
+            elif url.path == "/memory/query":
+                sql = (qs.get("sql") or [""])[0]
+                self._memory_text(lambda: memory.query(sql), "sql query")
             else:
                 self._static(url.path)
 
@@ -60,11 +77,14 @@ def _make_handler(hub: ObserverHub, memory: MemoryStore):
             content_type = CONTENT_TYPES.get(target.suffix, "application/octet-stream")
             self._send(HTTPStatus.OK, target.read_bytes(), content_type)
 
-        def _memory_note(self, key: str):
+        def _memory_text(self, fn, label: str):
             try:
-                text = memory.render_note_for_observer(key)
+                text = fn()
+            except MemoryStoreError as e:
+                self._send(HTTPStatus.BAD_REQUEST, str(e).encode(), "text/plain; charset=utf-8")
+                return
             except Exception as e:
-                logger.warning(f"Failed to read note {key!r} for observer: {e}")
+                logger.warning(f"Failed to serve memory {label} for observer: {e}")
                 self._send(
                     HTTPStatus.SERVICE_UNAVAILABLE,
                     b"Memory store is unavailable.",

@@ -18,9 +18,9 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 from pokemon_agent.agents.base import BaseAgent
 from pokemon_agent.agents.prompts import (
     AFTER_FAILURE_REFUSAL,
-    AFTER_GAME_ACTION_REFUSAL,
-    GAME_ACTION_NOT_LAST_REFUSAL,
+    MULTIPLE_GAME_ACTIONS_REFUSAL,
     RESUME_STEP_PREFIX,
+    ROTATED_STEP_PREFIX,
     START_STEP_PREFIX,
     STEP_PREFIX,
     SUMMARY_PROMPT,
@@ -132,15 +132,14 @@ class SimpleAgent(BaseAgent):
         return {"role": "tool", "tool_call_id": tool_call.id, "content": str(result)}, failed
 
     def _refusal(self, tool_calls: list, index: int, failed: str | None) -> str | None:
-        """Why tool_calls[index] must not run, or None: calls run in order, the first failure stops the rest, and a game
-        action must be a response's last call."""
-        game_actions = {name for name, tool in self.tool_factory.tools.items() if tool.ends_turn}
-        if any(call.function.name in game_actions for call in tool_calls[:index]):
-            return AFTER_GAME_ACTION_REFUSAL
+        """Why tool_calls[index] must not run, or None: calls run in order, the first failure stops the rest, and at
+        most one game action is allowed per response (bookkeeping/memory tools may appear in any order)."""
         if failed:
             return AFTER_FAILURE_REFUSAL.format(failed=failed)
-        if tool_calls[index].function.name in game_actions and index != len(tool_calls) - 1:
-            return GAME_ACTION_NOT_LAST_REFUSAL
+        game_actions = {name for name, tool in self.tool_factory.tools.items() if tool.ends_turn}
+        if tool_calls[index].function.name in game_actions:
+            if sum(1 for call in tool_calls if call.function.name in game_actions) > 1:
+                return MULTIPLE_GAME_ACTIONS_REFUSAL
         return None
 
     def _emit_usage(self, usage):
@@ -270,36 +269,26 @@ class SimpleAgent(BaseAgent):
         response = self._generate(summary_api_messages)
 
         logger.info(f"Summary response usage: {response.usage}")
-        summary_text = response.text or "Summary generation failed."
+        summary_text = (response.text or "").strip() or self.memory.build_fallback_episode_summary(
+            end_turn=self.steps_completed + 1
+        )
         ep_id = self.memory.record_episode(summary_text, end_turn=self.steps_completed + 1)
         self.memory.append_event(
             "compaction",
             text=summary_text,
-            payload={"episode_id": ep_id, "messages": len(self.message_history)},
+            payload={"episode_id": ep_id, "messages": len(self.message_history), "rotated": True},
             ok=True,
         )
         self.publish_memory()
         self.emit("summary", text=summary_text, messages=len(self.message_history))
-        logger.info("[Agent] Game Progress Summary:")
-        logger.info(f"{summary_text}")
+        logger.info("[Agent] Archived non-cumulative L1 episode and rotated to fresh conversation window.")
 
-        prefix_content = (
-            f"CONVERSATION HISTORY SUMMARY (representing {self.max_history} previous messages): {summary_text}"
-        )
-        suffix_content = (
-            "\nYou were just asked to summarize your playthrough so far, which is the summary you see above. "
-            "You may now continue playing by selecting your next action."
-        )
+        # Start the fresh window cleanly with only L0 pinned notes, L1 index scent, and the current observation.
         user_message = self._game_state_message(
             self.observe(),
-            prefix_content=prefix_content,
-            suffix_content=suffix_content,
+            prefix_content=ROTATED_STEP_PREFIX,
         )
-
-        # Seed the new history after summarization
         self.message_history = [user_message]
-
-        logger.info("[Agent] Message history condensed into summary.")
 
 
 def _jsonable(item):

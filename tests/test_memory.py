@@ -203,6 +203,21 @@ class TestMemoryStore(unittest.TestCase):
         self.assertIn("2 | 11 | 15", ep_rows)
         self.assertIn("episode #2", self.store.search("Boulder Badge", scope="episodes"))
 
+        # render_l0() surfaces high-scent L1 pointers (recent episode titles + unpinned note keys).
+        self.store.note_set("route/pewter", "Gym is north of PC", pinned=False)
+        l0_scent = self.store.render_l0()
+        self.assertIn("Recent L1 episodes", l0_scent)
+        self.assertIn("#2 (t11-15", l0_scent)
+        self.assertIn("Defeated Brock", l0_scent)
+        self.assertIn("Unpinned L1 notes: route/pewter (t15)", l0_scent)
+
+        # Deterministic fallback summary covers events since last episode.
+        self.store.turn = 16
+        self.store.append_event("observation", name="state", text="Route 3")
+        fb = self.store.build_fallback_episode_summary(end_turn=16)
+        self.assertIn("Segment turns 16-16", fb)
+        self.assertIn("observation/state=1", fb)
+
         # Snapshot and restore into a new DB path.
         snap = Path(self._tmp.name) / "snap" / "memory.db"
         self.store.snapshot_to(snap)
@@ -292,8 +307,9 @@ class TestToolsAndIntegration(unittest.TestCase):
         self.assertNotIn("stitched_map", h_default)
         self.assertIn("stitched_map", helper_system_prompt("gpt-6", 50, stitched_map=True))
 
-        # ObserverHub + ObserverServer serve notes and stats cleanly, and return 503 if the store is closed.
+        # ObserverHub + ObserverServer serve notes, episodes, describe, search, query, and 503 when closed.
         from urllib.error import HTTPError
+        from urllib.parse import quote
         from urllib.request import urlopen
 
         from pokemon_agent.observer.server import ObserverServer
@@ -303,17 +319,45 @@ class TestToolsAndIntegration(unittest.TestCase):
         server = ObserverServer(hub, store, port=0).start()
         try:
             store.turn = 2
+            store.append_event("observation", name="state", text="Viridian Forest")
             store.note_set("active", "Explore Route 1", pinned=True)
+            store.note_set("old", "Old belief", pinned=False)
+            store.note_remove("old")
+            ep_id = store.record_episode("Route 1 Sprint\n- Walked north from Pallet Town.")
             hub.publish("memory", **store.observer_snapshot())
             sub, snap = hub.subscribe()
             hub.unsubscribe(sub)
             self.assertEqual(len(snap["memoryNotes"]), 1)
             self.assertEqual(snap["memoryNotes"][0]["key"], "active")
             self.assertTrue(snap["memoryNotes"][0]["pinned"])
+            self.assertEqual(len(snap["memoryDeletedNotes"]), 1)
+            self.assertEqual(snap["memoryDeletedNotes"][0]["key"], "old")
+            self.assertEqual(len(snap["memoryEpisodes"]), 1)
+            self.assertEqual(snap["memoryEpisodes"][0]["title"], "Route 1 Sprint")
+
             with urlopen(f"{server.url}memory?key=active", timeout=3) as resp:
                 body = resp.read().decode()
             self.assertIn("L0 PINNED", body)
             self.assertIn("Explore Route 1", body)
+
+            with urlopen(f"{server.url}memory/episode?id={ep_id}", timeout=3) as resp:
+                ep_body = resp.read().decode()
+            self.assertIn("Route 1 Sprint", ep_body)
+
+            with urlopen(f"{server.url}memory/describe", timeout=3) as resp:
+                self.assertIn("Memory Store Schema", resp.read().decode())
+
+            with urlopen(f"{server.url}memory/search?q=Viridian", timeout=3) as resp:
+                self.assertIn("Viridian", resp.read().decode())
+
+            q = quote("SELECT COUNT(*) FROM events")
+            with urlopen(f"{server.url}memory/query?sql={q}", timeout=3) as resp:
+                self.assertIn("\n1\n", resp.read().decode())
+
+            bad_q = quote("DELETE FROM events")
+            with self.assertRaises(HTTPError) as ctx_bad:
+                urlopen(f"{server.url}memory/query?sql={bad_q}", timeout=3)
+            self.assertEqual(ctx_bad.exception.code, 400)
 
             store.close()
             with self.assertRaises(HTTPError) as ctx:
@@ -321,6 +365,112 @@ class TestToolsAndIntegration(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 503)
         finally:
             server.stop()
+
+    def test_relaxed_tool_order_refusals(self):
+        from pokemon_agent.agents.copilot import CopilotAgent, _Batch
+
+        dummy = object.__new__(CopilotAgent)
+        dummy._cancelled_calls = set()
+        dummy._game_actions = {"press_buttons", "on_screen_keyboard_input"}
+        dummy._objective_set = False
+        dummy._objective_due = lambda: True
+
+        # Single game action + bookkeeping tools in any order (even when objective is due) are allowed.
+        batch = _Batch([("c1", "press_buttons"), ("c2", "objective"), ("c3", "note_set")])
+        self.assertIsNone(dummy._refusal(batch, "c1", "press_buttons"))
+        self.assertIsNone(dummy._refusal(batch, "c2", "objective"))
+        self.assertIsNone(dummy._refusal(batch, "c3", "note_set"))
+
+        # Missing objective on an objective-due turn is still refused.
+        batch_no_obj = _Batch([("c1", "press_buttons"), ("c2", "note_set")])
+        self.assertIn("objective", dummy._refusal(batch_no_obj, "c1", "press_buttons"))
+
+        dummy._objective_due = lambda: False
+
+        # Multiple game actions in one response are refused.
+        batch_dup = _Batch([("c1", "press_buttons"), ("c2", "press_buttons")])
+        self.assertIn("at most one game action", dummy._refusal(batch_dup, "c1", "press_buttons"))
+
+        # Game action paired with a read tool (before or after) is refused, while the read tool runs.
+        batch_read_first = _Batch([("c1", "memory_search"), ("c2", "press_buttons")])
+        self.assertIsNone(dummy._refusal(batch_read_first, "c1", "memory_search"))
+        self.assertIn("memory_search", dummy._refusal(batch_read_first, "c2", "press_buttons"))
+
+        batch_read_after = _Batch([("c1", "press_buttons"), ("c2", "memory_query")])
+        self.assertIn("memory_query", dummy._refusal(batch_read_after, "c1", "press_buttons"))
+
+    def test_copilot_session_rotation_and_checkpoint_generation(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from pokemon_agent.agents.copilot import CopilotAgent
+        from pokemon_agent.agents.copilot_config import CopilotAgentConfig
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agent = object.__new__(CopilotAgent)
+            agent.config = CopilotAgentConfig(context_rotation_threshold=0.85)
+            agent.run_store = SimpleNamespace(run_id="run-123")
+            agent.copilot_home = root / "sdk"
+            agent._session_generation = 0
+            agent.session_id = agent._current_session_id()
+            agent.steps_completed = 42
+            agent._compaction_request = "focus on gym"
+            agent.memory = MemoryStore(root / "memory.db")
+            agent.memory.turn = 42
+            agent.memory.append_event("observation", name="state", text="Pewter City")
+            emitted = []
+            agent.emit = lambda kind, **data: emitted.append((kind, data))
+            agent.publish_memory = lambda: None
+
+            old_session = MagicMock()
+            old_session.rpc.metadata.context_info = AsyncMock(
+                return_value=SimpleNamespace(context_info=SimpleNamespace(total_tokens=115_000, limit=131_072))
+            )
+            old_session.rpc.history.compact = AsyncMock(
+                return_value=SimpleNamespace(
+                    success=True, summary_content="Pewter Gym Prep\n- Reached Pewter City\n- Healed team"
+                )
+            )
+            old_session.disconnect = AsyncMock()
+
+            new_session = MagicMock()
+            agent._open_session = AsyncMock(return_value=new_session)
+
+            try:
+                self.assertEqual(agent.session_id, "run-123")
+                self.assertTrue(asyncio.run(agent._should_rotate(old_session)))
+
+                rotated = asyncio.run(agent._rotate_session(MagicMock(), old_session))
+                self.assertIs(rotated, new_session)
+                self.assertEqual(agent._session_generation, 1)
+                self.assertEqual(agent.session_id, "run-123-s1")
+                old_session.disconnect.assert_awaited_once()
+                agent._open_session.assert_awaited_once()
+
+                # Episode recorded in L1 with real title (not injected into new session).
+                ep = agent.memory.query("SELECT episode_id, title, end_turn FROM episodes")
+                self.assertIn("Pewter Gym Prep", ep)
+                self.assertIn("| 42", ep)
+                self.assertTrue(any(k == "summary" and d.get("after") == 0 for k, d in emitted))
+
+                # Checkpoint round-trips session_generation cleanly.
+                (agent._session_dir()).mkdir(parents=True)
+                (agent._session_dir() / "events.jsonl").write_text("{}\n")
+                ckpt = root / "ckpt"
+                ckpt.mkdir()
+                agent.write_agent_state(ckpt)
+
+                agent._session_generation = 0
+                agent.session_id = "run-123"
+                agent.resume_session = False
+                agent.restore_agent_state(ckpt)
+                self.assertEqual(agent._session_generation, 1)
+                self.assertEqual(agent.session_id, "run-123-s1")
+                self.assertTrue(agent.resume_session)
+            finally:
+                agent.memory.close()
 
 
 if __name__ == "__main__":

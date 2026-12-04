@@ -539,10 +539,32 @@ class MemoryStore:
         ).fetchone()
         return int(row[0])
 
+    def build_fallback_episode_summary(self, end_turn: int | None = None) -> str:
+        """Deterministic domain-agnostic episode digest used if LLM episode summarization fails."""
+        with self._lock:
+            prev = self._conn.execute(
+                "SELECT end_turn, end_seq FROM episodes ORDER BY episode_id DESC LIMIT 1"
+            ).fetchone()
+            start_seq = (prev["end_seq"] + 1) if prev else 1
+            rows = self._conn.execute(
+                "SELECT kind, COALESCE(name, '') AS name, COUNT(*) AS n "
+                "FROM events WHERE seq >= ? GROUP BY kind, name ORDER BY n DESC LIMIT 10",
+                (start_seq,),
+            ).fetchall()
+            bounds = self._conn.execute(
+                "SELECT MIN(turn), MAX(turn), COUNT(*) FROM events WHERE seq >= ?",
+                (start_seq,),
+            ).fetchone()
+        min_t, max_t, total = bounds
+        t0 = min_t or ((prev["end_turn"] + 1) if prev else 1)
+        t1 = end_turn if end_turn is not None else (max_t or self.turn)
+        breakdown = ", ".join(f"{(r['kind'] + '/' + r['name']) if r['name'] else r['kind']}={r['n']}" for r in rows)
+        return f"Segment turns {t0}-{t1} ({total} events)\n- Event breakdown: {breakdown or 'none'}"
+
     # ----- L0 prompt rendering & observer views -------------------------------------------------------------------
 
-    def render_l0(self) -> str:
-        """Render L0 pinned notes + a one-line L1/L2 epistemic scent summary for injection into each turn."""
+    def render_l0(self, recent_episodes: int = 5, max_l1_notes: int = 10) -> str:
+        """Render L0 pinned notes + high-scent L1 pointers (recent episodes & unpinned note keys) for each turn."""
         with self._lock:
             pinned = self._conn.execute(
                 "SELECT key, content, source_seqs, updated_turn FROM notes "
@@ -554,15 +576,25 @@ class MemoryStore:
             obs_row = self._conn.execute(
                 "SELECT seq FROM events WHERE kind = 'observation' ORDER BY seq DESC LIMIT 1"
             ).fetchone()
-            l1_notes = self._conn.execute(
+            l1_note_count = self._conn.execute(
                 "SELECT COUNT(*) FROM notes WHERE pinned = 0 AND deleted_turn IS NULL"
             ).fetchone()[0]
-            episodes = self._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
+            l1_notes = self._conn.execute(
+                "SELECT key, updated_turn FROM notes "
+                "WHERE pinned = 0 AND deleted_turn IS NULL ORDER BY updated_turn DESC LIMIT ?",
+                (max_l1_notes,),
+            ).fetchall()
+            ep_count = self._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
+            episodes = self._conn.execute(
+                "SELECT episode_id, start_turn, end_turn, start_seq, end_seq, title "
+                "FROM episodes ORDER BY episode_id DESC LIMIT ?",
+                (recent_episodes,),
+            ).fetchall()
 
         used = sum(len(r["content"]) for r in pinned)
         lines = [f"Pinned working memory (L0 — {used:,}/{self.l0_max_chars:,} chars):"]
         if not pinned:
-            lines.append("(empty — use note_set with pinned=true for active working context that survives compaction)")
+            lines.append("(empty — use note_set with pinned=true for active working context that survives context rotation)")
         else:
             for row in pinned:
                 seqs = json.loads(row["source_seqs"] or "[]")
@@ -582,40 +614,78 @@ class MemoryStore:
         else:
             span = "empty"
         lines.append(
-            f"Memory store index: {ev_count:,} events ({span}), {l1_notes} unpinned notes, {episodes} episodes. "
-            "Query with memory_describe / memory_search / memory_query."
+            f"Memory store index: {ev_count:,} events ({span}), {l1_note_count} unpinned notes, {ep_count} episodes."
         )
+        if episodes:
+            header = (
+                f"Recent L1 episodes (showing {len(episodes)} of {ep_count}; full summaries in `episodes` table):"
+                if ep_count > len(episodes)
+                else "Recent L1 episodes (full summaries in `episodes` table):"
+            )
+            lines.append(header)
+            for ep in episodes:
+                lines.append(
+                    f"  #{ep['episode_id']} (t{ep['start_turn']}-{ep['end_turn']}, seq {ep['start_seq']}-{ep['end_seq']}): "
+                    f"{ep['title']}"
+                )
+        if l1_notes:
+            note_list = ", ".join(f"{n['key']} (t{n['updated_turn']})" for n in l1_notes)
+            more = f" (+{l1_note_count - len(l1_notes)} more)" if l1_note_count > len(l1_notes) else ""
+            lines.append(f"Unpinned L1 notes: {note_list}{more}")
+        lines.append("Query any tier with memory_describe / memory_search / memory_query / memory_view_asset.")
         return "\n".join(lines)
 
     def observer_snapshot(self) -> dict[str, Any]:
-        """Structured snapshot of active notes and store counts for the observer UI."""
+        """Structured snapshot of active/deleted notes, L1 episodes, and store counts for the observer UI."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT key, content, source_seqs, pinned, created_turn, updated_turn, updated_ts "
-                "FROM notes WHERE deleted_turn IS NULL ORDER BY pinned DESC, key ASC"
+                "SELECT key, content, source_seqs, pinned, created_turn, updated_turn, updated_ts, deleted_turn "
+                "FROM notes ORDER BY (deleted_turn IS NOT NULL) ASC, pinned DESC, key ASC"
+            ).fetchall()
+            ep_rows = self._conn.execute(
+                "SELECT episode_id, start_turn, end_turn, start_seq, end_seq, title, length(summary) AS sz "
+                "FROM episodes ORDER BY episode_id DESC LIMIT 100"
             ).fetchall()
             ev_count = self._conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
             ep_count = self._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
             as_count = self._conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0]
         notes = []
+        deleted_notes = []
         l0_chars = 0
         for r in rows:
             size = len(r["content"])
-            if r["pinned"]:
-                l0_chars += size
-            notes.append(
-                {
-                    "key": r["key"],
-                    "pinned": bool(r["pinned"]),
-                    "source_seqs": json.loads(r["source_seqs"] or "[]"),
-                    "created_turn": r["created_turn"],
-                    "updated_turn": r["updated_turn"],
-                    "updated_ts": r["updated_ts"],
-                    "size": size,
-                }
-            )
+            entry = {
+                "key": r["key"],
+                "pinned": bool(r["pinned"]),
+                "source_seqs": json.loads(r["source_seqs"] or "[]"),
+                "created_turn": r["created_turn"],
+                "updated_turn": r["updated_turn"],
+                "updated_ts": r["updated_ts"],
+                "deleted_turn": r["deleted_turn"],
+                "size": size,
+            }
+            if r["deleted_turn"] is None:
+                if r["pinned"]:
+                    l0_chars += size
+                notes.append(entry)
+            else:
+                deleted_notes.append(entry)
+        episodes = [
+            {
+                "episode_id": r["episode_id"],
+                "start_turn": r["start_turn"],
+                "end_turn": r["end_turn"],
+                "start_seq": r["start_seq"],
+                "end_seq": r["end_seq"],
+                "title": r["title"],
+                "size": r["sz"],
+            }
+            for r in ep_rows
+        ]
         return {
             "notes": notes,
+            "deleted_notes": deleted_notes,
+            "episodes": episodes,
             "stats": {
                 "events": ev_count,
                 "episodes": ep_count,
@@ -624,6 +694,23 @@ class MemoryStore:
                 "l0_max_chars": self.l0_max_chars,
             },
         }
+
+    def render_episode_for_observer(self, episode_id: int) -> str:
+        """Human-readable representation of one L1 episode for the observer HTTP endpoint."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT episode_id, start_turn, end_turn, start_seq, end_seq, title, summary "
+                "FROM episodes WHERE episode_id = ?",
+                (int(episode_id),),
+            ).fetchone()
+        if row is None:
+            return f"Episode #{episode_id} not found."
+        header = [
+            f"# Episode #{row['episode_id']}: {row['title']}",
+            f"turns {row['start_turn']}-{row['end_turn']} · seqs {row['start_seq']}-{row['end_seq']}",
+            "",
+        ]
+        return "\n".join(header) + row["summary"]
 
     def render_note_for_observer(self, key: str) -> str:
         """Human-readable representation of one note (with provenance metadata) for the observer HTTP endpoint."""

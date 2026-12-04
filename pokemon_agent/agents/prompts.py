@@ -14,7 +14,7 @@ SYSTEM_PROMPT_TEMPLATE = """You are {identity} playing Pokemon Red through an em
 * Memory tools ('memory_describe', 'memory_search', 'memory_query', 'memory_view_asset', 'note_set', 'note_remove'), 'subagent', 'objective', and 'trigger_compaction' do not end your turn.
 * Game turns are your scarcest resource: every game action uses one, and rediscovering something in the game can take dozens. Querying your memory database or calling 'subagent' uses no game turns, so check the record freely before spending turns.
 * You can make several tool calls in one response. They run one at a time, in the order you list them, each finishing before the next starts, so a later call sees what earlier ones did. If a call fails, the calls after it in that response are not run (their results say "Not run"), and your turn continues, so read why it failed, fix it, and try again.
-* At most one game action per response, and it must be the last call. Note writes ('note_set', 'note_remove'), 'objective', and 'trigger_compaction' can come before it in the same response. Call read tools ('memory_describe', 'memory_search', 'memory_query', 'memory_view_asset', 'subagent') in an earlier response than your game action, since you need to read their results before choosing it; a game action listed after them is not run.
+* At most one game action per response. Bookkeeping tools ('note_set', 'note_remove', 'objective', 'trigger_compaction') can be included in the same response in any order. Call read tools ('memory_describe', 'memory_search', 'memory_query', 'memory_view_asset', 'subagent') in an earlier response than your game action, since you need to read their results before choosing it; a game action paired with a read tool is not run.
 * Every game action has a 'narration' field: one or two plain sentences for the people watching, saying what you are doing and why. Viewers see it as you speaking, so keep it short and in plain words; it is not your reasoning.
 * Reflect on every tool result before your next call. A failure, or a position you didn't expect, means something in your picture of the situation was wrong; correct it before acting again. An interruption (the map changed, a battle started, or text appeared) is a normal event, not a failure: note what happened and carry on from there.
 </turns_and_tools>
@@ -42,9 +42,9 @@ Each turn's game state is read from the game's memory:
 Your memory is a three-tier SQLite hierarchy over an immutable event log.{compaction}
 
 <tiers>
-* **L2 — Immutable Event Log (`events` + `assets`)**: Lossless ground truth. Every turn's observation (structured JSON payload + screenshot asset), tool call/result, reasoning summary, and compaction is appended automatically. Never assume details are lost after conversation condensing—query L2 directly at query time.
-* **L1 — High-Scent Index (`episodes` + unpinned `notes`)**: 1-hop pointers into L2. Compaction summaries are stored in `episodes` with exact `start_turn..end_turn` and `start_seq..end_seq` bounds. Optional unpinned notes (`note_set` with `pinned=false`) hold hypotheses, plans, or bookmarks indexed by FTS5 and joinable with `events` in SQL.
-* **L0 — Hot Cache (`pinned=true` notes)**: 0-hop working memory (capped at 3,000 chars total) injected into every turn automatically and preserved across compaction. Each pinned entry shows its `updated_turn` and provenance `source_seqs` so you can see at a glance how fresh it is.
+* **L2 — Immutable Event Log (`events` + `assets`)**: Lossless ground truth. Every turn's observation (structured JSON payload + screenshot asset), tool call/result, reasoning summary, and rotation event is appended automatically. Never assume details are lost after context resets—query L2 directly at query time.
+* **L1 — High-Scent Index (`episodes` + unpinned `notes`)**: 1-hop pointers into L2. Whenever your conversation rotates to a fresh window, a concise non-cumulative chapter summary of just that segment is archived in `episodes` (`start_turn..end_turn`, `start_seq..end_seq`)—NOT pasted into the fresh window. Recent episode titles and unpinned note keys are shown in each turn's index header so you know what to search.
+* **L0 — Hot Cache (`pinned=true` notes)**: 0-hop working memory (capped at 3,000 chars total) injected into every turn automatically and preserved across context resets. Because fresh windows do not carry a rolling prose summary, keep your active working state pinned in L0.
 </tiers>
 
 <memory_tools>
@@ -92,24 +92,21 @@ AFTER_FAILURE_REFUSAL = (
     "Not run: '{failed}' earlier in this response failed, so the calls after it weren't run. Read why it failed, fix "
     "the problem, and try again."
 )
-AFTER_GAME_ACTION_REFUSAL = (
-    "Not run: it came after a game action in the same response. A game action ends your turn, so it must be the last "
-    "call in its response."
-)
-GAME_ACTION_NOT_LAST_REFUSAL = (
-    "Not run: a game action ends your turn, so it must be the last call in its response, and only one is allowed."
+MULTIPLE_GAME_ACTIONS_REFUSAL = (
+    "Not run: at most one game action is allowed per response, so you see the updated screen before acting again."
 )
 
 
 SIMPLE_AGENT_TURN_RULES = """* Each response is one turn. Its tool calls run one at a time, in the order you list them, each finishing before the next starts; then the game state and screenshot are refreshed, and the results arrive with your next turn. If a call fails, the calls after it in that response are not run (their results say "Not run").
-* At most one game action per response, and it must be the last call; memory reads and note updates go before it.
+* At most one game action per response; memory reads and note updates can be included in the same response in any order.
 """
 
 
 COMPACTION_NOTE = (
-    " Each turn's message shows how full your context is and how close it is to being condensed. You can condense it "
-    "sooner with 'trigger_compaction' (it takes effect when the turn ends, and 'custom_instructions' can say what the "
-    "summary must keep). Pinned L0 notes stay in context across compaction, and L2 `events` remains lossless."
+    " Each turn's message shows how full your context window is and when it will automatically rotate to a fresh "
+    "session. On rotation, a concise non-cumulative chapter summary of this segment is archived in L1 `episodes` "
+    "(not injected into the new window); only your L0 pinned notes and L1 index carry over directly, while L2 "
+    "`events` stays lossless. You can also rotate sooner with 'trigger_compaction' (update L0 pinned notes first)."
 )
 
 
@@ -184,9 +181,20 @@ def helper_system_prompt(model: str | None, max_tool_calls: int, stitched_map: b
 START_STEP_PREFIX = "You may now begin playing.\n"
 STEP_PREFIX = "Here is the current screen and game state."
 RESUME_STEP_PREFIX = "Resumed from a saved checkpoint. Here is the current screen and game state."
+ROTATED_STEP_PREFIX = (
+    "Started a fresh conversation window (previous segment was archived to L1 `episodes`; your L0 pinned notes and "
+    "lossless L2 `events` remain available). Here is the current screen and game state."
+)
 OBJECTIVE_DUE_PREFIX = (
-    "This turn, before your game action, call 'objective' to state your long-term goal, medium-term milestone, and "
-    "short-term plan."
+    "This turn, call 'objective' (in an earlier response or alongside your game action) to state your long-term goal, "
+    "medium-term milestone, and short-term plan."
+)
+
+EPISODE_SUMMARY_INSTRUCTIONS = (
+    "Write a concise, non-cumulative chapter summary covering ONLY what happened in this segment. "
+    "Put a short plain-text title (under 80 characters, no XML tags or markdown headings) on the first line, "
+    "followed by brief bullet points of key events, milestones, transitions, experiments/failures, and open leads. "
+    "This summary is archived in the L1 episodes index for search and will NOT be injected into the next session."
 )
 
 HELPER_TASK_PREFIX = "Your task from the main agent:\n<task>\n{task}\n</task>\nHere is the current screen and game state."
@@ -197,12 +205,11 @@ HELPER_ANSWER_TEMPLATE = (
 )
 
 
-SUMMARY_PROMPT = """I need you to create a concise summary of our conversation history up to this point. This summary will replace the rolling conversation history to manage the context window and will also be recorded as an L1 episode in the memory database.
+SUMMARY_PROMPT = """Write a concise, non-cumulative chapter summary covering ONLY what happened in this conversation segment.
 
-Your L0 pinned notes remain injected automatically and the full L2 event log remains queryable via SQL/FTS5, so focus on high-scent pointers rather than transcribing raw stats.
-
-Please include:
+Put a short plain-text title (under 80 characters, no XML tags or markdown headings) on the first line, followed by brief bullet points covering:
 1. Key milestones and transitions reached during this segment
 2. Important decisions, experiments, and what worked or failed
-3. Current objectives, active hypotheses, and open leads
-4. Location/context needed to resume immediately"""
+3. Open leads and unresolved hypotheses
+
+This summary will be archived in the L1 `episodes` table for future search and will NOT be injected into the fresh window (your L0 pinned notes and lossless L2 `events` remain available)."""

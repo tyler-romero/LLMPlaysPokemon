@@ -52,7 +52,8 @@ It plays with these tools:
   and size-capped pinned `notes` (L0) injected into every turn across compaction.
 - **`subagent`** asks a read-only helper to forage through the memory database and report back without using game turns.
 - **`objective`** records the model's current goals for people watching.
-- **`trigger_compaction`** lets the model condense its own conversation when it gets cluttered.
+- **`trigger_compaction`** archives a concise non-cumulative chapter summary of the current segment into L1 `episodes`
+  and rotates cleanly to a fresh context window seeded only with L0 pinned notes and L1 index pointers.
 - **`stitched_map`** (optional, off by default; enable with `--stitched-map`) stitches every observed text map of a
   location into one map.
 

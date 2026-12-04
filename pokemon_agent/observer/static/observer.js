@@ -51,10 +51,30 @@ const ui = {
   memoryFiles: $("memory-files"),
   memoryEmpty: $("memory-empty"),
   memoryStats: $("memory-stats"),
+  memoryL0Label: $("memory-l0-label"),
+  memoryL0Fill: $("memory-l0-fill"),
+  memoryShowDeleted: $("memory-show-deleted"),
   memoryReader: $("memory-reader"),
   memoryCurrent: $("memory-current"),
   memoryFollow: $("memory-follow"),
   memoryView: $("memory-view"),
+  tabNotes: $("tab-notes"),
+  tabEpisodes: $("tab-episodes"),
+  tabExplore: $("tab-explore"),
+  panelNotes: $("panel-notes"),
+  panelEpisodes: $("panel-episodes"),
+  panelExplore: $("panel-explore"),
+  episodeList: $("episode-list"),
+  episodeEmpty: $("episode-empty"),
+  episodeReader: $("episode-reader"),
+  episodeCurrent: $("episode-current"),
+  episodeView: $("episode-view"),
+  exploreForm: $("explore-form"),
+  exploreInput: $("explore-input"),
+  exploreStatus: $("explore-status"),
+  exploreView: $("explore-view"),
+  exploreModeSearch: $("explore-mode-search"),
+  exploreModeSql: $("explore-mode-sql"),
   sound: $("sound"),
 };
 
@@ -70,7 +90,20 @@ const run = {
   tools: new Map(),
   latestThought: null,
   follow: true,
-  memory: { selected: null, followModel: true, reason: null, activity: new Map(), notes: [], stats: {} },
+  memory: {
+    tab: "notes",
+    showDeleted: false,
+    selected: null,
+    selectedEpisode: null,
+    followModel: true,
+    reason: null,
+    activity: new Map(),
+    notes: [],
+    deletedNotes: [],
+    episodes: [],
+    stats: {},
+    exploreMode: "search",
+  },
 };
 
 const MEMORY_ACTIONS = {
@@ -745,24 +778,69 @@ const relativeTime = (t) => {
   return `${Math.floor(seconds / 86400)}d ago`;
 };
 
-function renderMemory(notes = run.memory.notes, stats = run.memory.stats) {
-  run.memory.notes = Array.isArray(notes) ? notes : [];
-  run.memory.stats = stats || {};
-  const pinnedCount = run.memory.notes.filter((n) => n.pinned).length;
-  const evCount = run.memory.stats.events ?? 0;
-  if (ui.memoryStats) {
-    ui.memoryStats.textContent = `${pinnedCount} L0 · ${run.memory.notes.length} notes · ${evCount.toLocaleString()} events`;
+function setMemoryTab(tab) {
+  run.memory.tab = tab;
+  for (const [name, btn, panel] of [
+    ["notes", ui.tabNotes, ui.panelNotes],
+    ["episodes", ui.tabEpisodes, ui.panelEpisodes],
+    ["explore", ui.tabExplore, ui.panelExplore],
+  ]) {
+    btn.setAttribute("aria-selected", String(name === tab));
+    panel.hidden = name !== tab;
   }
-  ui.memoryEmpty.hidden = run.memory.notes.length > 0;
-  ui.memoryFiles.replaceChildren(...run.memory.notes.map((note) => {
+}
+
+for (const btn of [ui.tabNotes, ui.tabEpisodes, ui.tabExplore]) {
+  btn.addEventListener("click", () => setMemoryTab(btn.dataset.tab));
+}
+
+ui.memoryShowDeleted.addEventListener("click", () => {
+  run.memory.showDeleted = !run.memory.showDeleted;
+  ui.memoryShowDeleted.setAttribute("aria-pressed", String(run.memory.showDeleted));
+  renderMemory();
+});
+
+function renderMemory(
+  notes = run.memory.notes,
+  stats = run.memory.stats,
+  episodes = run.memory.episodes,
+  deletedNotes = run.memory.deletedNotes,
+) {
+  run.memory.notes = Array.isArray(notes) ? notes : [];
+  run.memory.deletedNotes = Array.isArray(deletedNotes) ? deletedNotes : [];
+  run.memory.episodes = Array.isArray(episodes) ? episodes : [];
+  run.memory.stats = stats || {};
+
+  const evCount = run.memory.stats.events ?? 0;
+  const epCount = run.memory.stats.episodes ?? run.memory.episodes.length;
+  const l0Chars = run.memory.stats.l0_chars ?? 0;
+  const l0Max = run.memory.stats.l0_max_chars || 3000;
+  if (ui.memoryStats) {
+    ui.memoryStats.textContent = `${evCount.toLocaleString()} ev · ${epCount} ep`;
+  }
+  ui.tabNotes.textContent = `NOTES (${run.memory.notes.length})`;
+  ui.tabEpisodes.textContent = `EPISODES (${epCount})`;
+  ui.memoryL0Label.textContent = `L0 ${l0Chars.toLocaleString()}/${l0Max.toLocaleString()} ch`;
+  ui.memoryL0Fill.style.setProperty("--fill", String(Math.min(1, l0Chars / l0Max)));
+
+  const delCount = run.memory.deletedNotes.length;
+  ui.memoryShowDeleted.hidden = delCount === 0;
+  ui.memoryShowDeleted.textContent = run.memory.showDeleted ? `Hide removed (${delCount})` : `Show removed (${delCount})`;
+
+  const shownNotes = run.memory.showDeleted ? [...run.memory.notes, ...run.memory.deletedNotes] : run.memory.notes;
+  ui.memoryEmpty.hidden = shownNotes.length > 0;
+  ui.memoryFiles.replaceChildren(...shownNotes.map((note) => {
     const item = el("li");
     const activity = run.memory.activity.get(note.key);
     const button = el("button", "memory__file");
     button.type = "button";
     button.dataset.path = note.key;
+    const isDeleted = note.deleted_turn !== null && note.deleted_turn !== undefined;
+    if (isDeleted) button.dataset.deleted = "true";
     const name = el("span");
     name.append(icon("i-cursor", "cursor"));
-    name.append(el("span", "", `${note.pinned ? "[L0] " : ""}${note.key}`));
+    const tag = isDeleted ? "[DEL] " : note.pinned ? "[L0] " : "[L1] ";
+    name.append(el("span", "", `${tag}${note.key}`));
     const updatedLabel = el(
       "span",
       "memory__updated",
@@ -783,6 +861,106 @@ function renderMemory(notes = run.memory.notes, stats = run.memory.stats) {
     item.append(button);
     return item;
   }));
+
+  renderEpisodes();
+}
+
+function renderEpisodes() {
+  const eps = run.memory.episodes;
+  ui.episodeEmpty.hidden = eps.length > 0;
+  ui.episodeList.replaceChildren(...eps.map((ep) => {
+    const item = el("li");
+    const button = el("button", "memory__file");
+    button.type = "button";
+    button.dataset.episodeId = String(ep.episode_id);
+    const name = el("span");
+    name.append(icon("i-cursor", "cursor"));
+    name.append(el("span", "", `#${ep.episode_id} ${ep.title}`));
+    button.append(
+      name,
+      el("span", "memory__activity", ""),
+      el("span", "memory__updated", `t${ep.start_turn}-${ep.end_turn}`),
+      el("span", "memory__size", `${ep.size} ch`),
+    );
+    if (ep.episode_id === run.memory.selectedEpisode) button.setAttribute("aria-current", "true");
+    button.addEventListener("click", () => openEpisode(ep.episode_id));
+    item.append(button);
+    return item;
+  }));
+}
+
+async function openEpisode(episodeId) {
+  run.memory.selectedEpisode = episodeId;
+  for (const button of ui.episodeList.querySelectorAll("button")) {
+    const active = Number(button.dataset.episodeId) === episodeId;
+    button.toggleAttribute("aria-current", active);
+    if (active) button.setAttribute("aria-current", "true");
+  }
+  ui.episodeReader.hidden = false;
+  ui.episodeCurrent.replaceChildren(el("b", "", "EPISODE"), document.createTextNode(`#${episodeId}`));
+  try {
+    const response = await fetch(`/memory/episode?id=${encodeURIComponent(episodeId)}`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    ui.episodeView.textContent = await response.text();
+  } catch {
+    ui.episodeView.textContent = "Couldn't load this episode. The run may have ended.";
+  }
+}
+
+function setExploreMode(mode) {
+  run.memory.exploreMode = mode;
+  ui.exploreModeSearch.setAttribute("aria-pressed", String(mode === "search"));
+  ui.exploreModeSql.setAttribute("aria-pressed", String(mode === "sql"));
+  ui.exploreInput.placeholder =
+    mode === "sql"
+      ? "SELECT turn, kind, name, substr(text,1,80) FROM events ORDER BY seq DESC LIMIT 20"
+      : "Search events, notes, episodes (FTS5)…";
+}
+
+ui.exploreModeSearch.addEventListener("click", () => setExploreMode("search"));
+ui.exploreModeSql.addEventListener("click", () => setExploreMode("sql"));
+
+async function runExplore(url, label) {
+  ui.exploreStatus.textContent = `Running ${label}…`;
+  try {
+    const response = await fetch(url);
+    const text = await response.text();
+    if (!response.ok && response.status !== 400) throw new Error(`HTTP ${response.status}`);
+    ui.exploreStatus.textContent = response.ok ? label : `${label} (error)`;
+    ui.exploreView.textContent = text;
+  } catch (err) {
+    ui.exploreStatus.textContent = `${label} failed`;
+    ui.exploreView.textContent = `Couldn't query memory store (${err.message || "unavailable"}).`;
+  }
+}
+
+ui.exploreForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const value = ui.exploreInput.value.trim();
+  if (!value) return;
+  if (run.memory.exploreMode === "sql") {
+    runExplore(`/memory/query?sql=${encodeURIComponent(value)}`, "SQL query");
+  } else {
+    runExplore(`/memory/search?q=${encodeURIComponent(value)}`, `FTS5 "${value}"`);
+  }
+});
+
+const EXPLORE_PRESETS = {
+  recent: "SELECT seq, turn, kind, name, ok, substr(text, 1, 90) AS preview FROM events ORDER BY seq DESC LIMIT 20",
+  tools: "SELECT name, COUNT(*) AS calls, SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) AS failed FROM events WHERE kind = 'tool' GROUP BY name ORDER BY calls DESC",
+};
+
+for (const chip of document.querySelectorAll(".explore__chip")) {
+  chip.addEventListener("click", () => {
+    const preset = chip.dataset.preset;
+    if (preset === "describe") {
+      runExplore("/memory/describe", "Schema");
+    } else if (EXPLORE_PRESETS[preset]) {
+      setExploreMode("sql");
+      ui.exploreInput.value = EXPLORE_PRESETS[preset];
+      runExplore(`/memory/query?sql=${encodeURIComponent(EXPLORE_PRESETS[preset])}`, chip.textContent);
+    }
+  });
 }
 setInterval(() => renderMemory(), 10_000);
 
@@ -849,7 +1027,7 @@ function applySnapshot(snapshot) {
   renderRun(snapshot.run || {});
   renderState(snapshot.state);
   run.memory.activity.clear();
-  renderMemory(snapshot.memoryNotes, snapshot.memoryStats);
+  renderMemory(snapshot.memoryNotes, snapshot.memoryStats, snapshot.memoryEpisodes, snapshot.memoryDeletedNotes);
   audio.sampleRate = snapshot.audioSampleRate || audio.sampleRate;
   drawFrame(snapshot.frame);
 
@@ -905,8 +1083,9 @@ function handle(event, options = { live: true }) {
       break;
     case "state": renderState(event.state); break;
     case "memory":
-      renderMemory(event.notes, event.stats);
+      renderMemory(event.notes, event.stats, event.episodes, event.deleted_notes);
       if (run.memory.selected) openMemory(run.memory.selected, run.memory.reason);
+      if (run.memory.selectedEpisode) openEpisode(run.memory.selectedEpisode);
       break;
     case "usage": $("run-tokens").textContent = `${formatTokens(event.input)} in`; break;
     case "thought": addThought(event, options); break;

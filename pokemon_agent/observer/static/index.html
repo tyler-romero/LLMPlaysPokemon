@@ -116,14 +116,66 @@
 
   <section class="memory" aria-labelledby="memory-title">
     <h2 class="label" id="memory-title"><span>MEMORY</span><span class="label__aside" id="memory-stats">SQLite L0/L1/L2</span></h2>
-    <ul class="memory__files" id="memory-files"></ul>
-    <p class="empty" id="memory-empty">No notes yet.</p>
-    <div class="memory__reader" id="memory-reader" hidden>
-      <div class="memory__current">
-        <p id="memory-current" aria-live="polite"></p>
-        <button class="memory__follow" id="memory-follow" type="button" hidden>Follow model</button>
+    <div class="memory__tabs" role="tablist" aria-label="Memory tiers">
+      <button class="memory__tab" id="tab-notes" role="tab" type="button" aria-selected="true" data-tab="notes">NOTES</button>
+      <button class="memory__tab" id="tab-episodes" role="tab" type="button" aria-selected="false" data-tab="episodes">EPISODES</button>
+      <button class="memory__tab" id="tab-explore" role="tab" type="button" aria-selected="false" data-tab="explore">EXPLORE</button>
+    </div>
+
+    <div class="memory__panel" id="panel-notes" role="tabpanel" aria-labelledby="tab-notes">
+      <div class="memory__meta">
+        <div class="memory__budget" title="L0 pinned working memory budget">
+          <span class="memory__budget-label" id="memory-l0-label">L0 0/3,000</span>
+          <div class="memory__budget-bar"><div class="memory__budget-fill" id="memory-l0-fill"></div></div>
+        </div>
+        <button class="memory__toggle" id="memory-show-deleted" type="button" hidden aria-pressed="false">Show removed</button>
       </div>
-      <pre class="memory__view" id="memory-view"></pre>
+      <ul class="memory__files" id="memory-files"></ul>
+      <p class="empty" id="memory-empty">No notes yet.</p>
+      <div class="memory__reader" id="memory-reader" hidden>
+        <div class="memory__current">
+          <p id="memory-current" aria-live="polite"></p>
+          <button class="memory__follow" id="memory-follow" type="button" hidden>Follow model</button>
+        </div>
+        <pre class="memory__view" id="memory-view"></pre>
+      </div>
+    </div>
+
+    <div class="memory__panel" id="panel-episodes" role="tabpanel" aria-labelledby="tab-episodes" hidden>
+      <ul class="memory__files" id="episode-list"></ul>
+      <p class="empty" id="episode-empty">No episodes archived yet.</p>
+      <div class="memory__reader" id="episode-reader" hidden>
+        <div class="memory__current">
+          <p id="episode-current" aria-live="polite"></p>
+        </div>
+        <pre class="memory__view" id="episode-view"></pre>
+      </div>
+    </div>
+
+    <div class="memory__panel memory__panel--explore" id="panel-explore" role="tabpanel" aria-labelledby="tab-explore" hidden>
+      <form class="explore__form" id="explore-form">
+        <div class="explore__controls">
+          <div class="explore__modes" role="group" aria-label="Query mode">
+            <button class="explore__mode" id="explore-mode-search" type="button" aria-pressed="true" data-mode="search">FTS5</button>
+            <button class="explore__mode" id="explore-mode-sql" type="button" aria-pressed="false" data-mode="sql">SQL</button>
+          </div>
+          <div class="explore__presets">
+            <button class="explore__chip" type="button" data-preset="describe" title="Show tables and auto-discovered JSON paths">Schema</button>
+            <button class="explore__chip" type="button" data-preset="recent" title="Latest 20 L2 events">Recent</button>
+            <button class="explore__chip" type="button" data-preset="tools" title="Tool call counts and failures">Tools</button>
+          </div>
+        </div>
+        <div class="explore__input-row">
+          <input class="explore__input" id="explore-input" type="text" placeholder="Search events, notes, episodes (FTS5)…" autocomplete="off" spellcheck="false">
+          <button class="explore__run" id="explore-run" type="submit">RUN</button>
+        </div>
+      </form>
+      <div class="memory__reader explore__reader">
+        <div class="memory__current">
+          <p id="explore-status">Read-only L1/L2 memory explorer</p>
+        </div>
+        <pre class="memory__view" id="explore-view">Click Schema, Recent, or Tools, or run an FTS5 search / read-only SQL query.</pre>
+      </div>
     </div>
   </section>
   </div>
