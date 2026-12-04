@@ -50,7 +50,7 @@ class SimpleAgent(BaseAgent):
         """
         super().__init__(rom_path, **kwargs)
         self.llm_config = llm_config
-        self.system_prompt = system_prompt(llm_config.model, agent="simple")
+        self.system_prompt = system_prompt(llm_config.model, agent="simple", stitched_map=self.stitched_map)
         self.llm = create_llm_adapter(llm_config)
         self.max_history = max_history
         logger.info(
@@ -96,20 +96,20 @@ class SimpleAgent(BaseAgent):
             self.message_history.append(resumed)
         logger.info(f"Restored {len(self.message_history)} conversation messages")
 
-    @staticmethod
     def _game_state_message(
+        self,
         observation: GameObservation,
         prefix_content: str | None = None,
         suffix_content: str | None = None,
     ) -> ChatCompletionUserMessageParam:
-        """Build a Chat Completions user message with the screenshot and game state."""
+        """Build a Chat Completions user message with L0 working memory, screenshot, and game state."""
         texts = [prefix_content] if prefix_content else []
         content_parts = [{"type": "text", "text": text} for text in texts]
         content_parts.append({"type": "text", "text": "Here is a screenshot of the screen:\n"})
         content_parts.append(
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{observation.screenshot_b64}"}}
         )
-        for section in BaseAgent.game_state_sections(observation):
+        for section in BaseAgent.game_state_sections(observation, l0_memory=self.memory.render_l0()):
             content_parts.append({"type": "text", "text": section})
         if suffix_content:
             content_parts.append({"type": "text", "text": suffix_content})
@@ -192,15 +192,22 @@ class SimpleAgent(BaseAgent):
                 # Add response to message history
                 self.message_history.extend(response.history_items)
 
-                # Display the model's reasoning
+                # Display and log the model's reasoning
+                tool_calls = response.tool_calls
                 if response.text:
                     logger.info(f"[Text] {response.text}")
                     self.emit("thought", text=response.text, step=steps_completed + 1)
                 else:
                     logger.info("[No Text] No text response from model")
+                req_names = [tc.function.name for tc in tool_calls]
+                if response.text or req_names:
+                    self.memory.append_event(
+                        "reasoning",
+                        text=(response.text or "").strip(),
+                        payload={"tool_requests": req_names} if req_names else None,
+                    )
 
                 # Process tool calls
-                tool_calls = response.tool_calls
                 failed = None
                 for index, tool_call in enumerate(tool_calls):
                     name = tool_call.function.name
@@ -264,6 +271,14 @@ class SimpleAgent(BaseAgent):
 
         logger.info(f"Summary response usage: {response.usage}")
         summary_text = response.text or "Summary generation failed."
+        ep_id = self.memory.record_episode(summary_text, end_turn=self.steps_completed + 1)
+        self.memory.append_event(
+            "compaction",
+            text=summary_text,
+            payload={"episode_id": ep_id, "messages": len(self.message_history)},
+            ok=True,
+        )
+        self.publish_memory()
         self.emit("summary", text=summary_text, messages=len(self.message_history))
         logger.info("[Agent] Game Progress Summary:")
         logger.info(f"{summary_text}")

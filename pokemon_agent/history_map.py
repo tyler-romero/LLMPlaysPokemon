@@ -1,19 +1,18 @@
-"""Stitch the per-turn text maps in the history into one map of a location, for the `history` tool's `map` action.
+"""Stitch the per-turn text maps in the event log into one map of a location, for the optional `stitched_map` tool.
 
 Everything comes from what the model was shown: each turn's text map (see Emulator.get_collision_map) and its
 press_buttons results. Where views of a cell disagree, the latest one wins; cells never on screen are unknown.
 """
 
+import json
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
-
-from pokemon_agent.history import HistoryItem
+from typing import Any
 
 MAP_MARKER = "Text-based map:"
 # A turn's text map in a dark cave: the current outline-only map, or (older runs) a note that it was withheld.
 DARK_MARKERS = ("It's dark here", "too dark here to see")
-COORDINATES = re.compile(r'"map_coordinates": \[\s*(-?\d+),\s*(-?\d+)\s*\]')
 DIRECTIONS = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}
 # describe_presses clauses: "right: moved to (3, 4)." / "down: you left A and are now in B at (3, 4)."
 PRESS = re.compile(
@@ -27,7 +26,8 @@ UNSEEN = "?"
 def parse_text_map(text: str):
     """The cells of one turn's text map, as {(x, y): symbol}, plus its level boundaries: vertical ones as the cell
     to their right, horizontal ones as the cell above them. Cells past the map's edge (~) are left out."""
-    lines = text.split(MAP_MARKER, 1)[1].strip("\n").split("\n")
+    body = text.split(MAP_MARKER, 1)[1] if MAP_MARKER in text else text
+    lines = body.strip("\n").split("\n")
     header = lines[0].split()
     if not header or header[0] != "y\\x":
         return {}, set(), set()
@@ -196,28 +196,44 @@ class SeenMap:
         return lines
 
 
-def stitch(items: list[HistoryItem], location: str, to_turn: int | None = None,
-           from_turn: int | None = None) -> SeenMap:
-    """Build the SeenMap of `location` from history items (in order), between from_turn and to_turn."""
+def stitch_from_events(
+    events: list[dict[str, Any]],
+    location: str,
+    to_turn: int | None = None,
+    from_turn: int | None = None,
+) -> SeenMap:
+    """Build the SeenMap of `location` from L2 `events` rows (in seq order), between from_turn and to_turn."""
     seen = SeenMap(location)
-    here, start = None, None
-    for item in items:
-        turn = item.turn or 0
+    here: str | None = None
+    start: tuple[int, int] | None = None
+    for event in events:
+        turn = int(event.get("turn") or 0)
         if to_turn is not None and turn > to_turn:
             break
-        if item.kind == "prompt":
-            here = item.location
-            coordinates = COORDINATES.search(item.text)
-            start = (int(coordinates[1]), int(coordinates[2])) if coordinates else None
+        kind = event.get("kind")
+        if kind == "observation":
+            payload_raw = event.get("payload_json")
+            try:
+                payload = json.loads(payload_raw) if payload_raw else {}
+            except Exception:
+                payload = {}
+            state = payload.get("state") if isinstance(payload, dict) else {}
+            if not isinstance(state, dict):
+                state = {}
+            here = state.get("location")
+            coords = state.get("map_coordinates")
+            start = (int(coords[0]), int(coords[1])) if isinstance(coords, list) and len(coords) == 2 else None
             seen.you = start if here == location else None
             if here == location and (from_turn is None or turn >= from_turn):
                 seen.visits.append(turn)
                 if start:
                     seen.stood.add(start)
-                if MAP_MARKER in item.text:
-                    seen.dark_turns += any(marker in item.text for marker in DARK_MARKERS)
-                    seen.add_view(turn, item.text)
-        elif item.kind == "tool" and item.tool == "press_buttons" and item.ok and here == location:
+                text_map = payload.get("text_map") if isinstance(payload, dict) else None
+                if isinstance(text_map, str) and text_map.strip():
+                    seen.dark_turns += any(marker in text_map for marker in DARK_MARKERS)
+                    seen.add_view(turn, text_map)
+        elif kind == "tool" and event.get("name") == "press_buttons" and event.get("ok") and here == location:
             if from_turn is None or turn >= from_turn:
-                seen.add_presses(turn, start, item.text)
+                seen.add_presses(turn, start, event.get("text") or "")
     return seen
+

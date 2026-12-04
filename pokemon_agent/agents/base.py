@@ -4,29 +4,20 @@ import logging
 from abc import ABC, abstractmethod
 from pathlib import Path
 
-from pokemon_agent.agents.prompts import (
-    FAILED_WRITE_NOTICE_TURNS,
-    NOTE_WRITE_TOOLS,
-    NOTES_STALE_EVERY,
-    NOTES_STALE_TURNS,
-    NOTICE_FAILED_WRITE,
-    NOTICE_NO_NOTES,
-    NOTICE_STALE,
-    NOTICE_UNVIEWED,
-)
 from pokemon_agent.game.emulator import Emulator
 from pokemon_agent.game.observation import GameObservation, get_screenshot_base64
-from pokemon_agent.memory.store import MEMORY_DIR, MEMORY_TOOL_SPECS, MemoryStore, reset_memory, snapshot_memory
+from pokemon_agent.memory.store import DEFAULT_DB_NAME, MemoryStore
 from pokemon_agent.observer.hub import ObserverHub
-from pokemon_agent.runs import RunStore, copy_tree
+from pokemon_agent.runs import RunStore
 from pokemon_agent.tools.base import ToolError, ToolOutput
-from pokemon_agent.tools.factory import ToolFactory
+from pokemon_agent.tools.factory import DEFAULT_TOOL_NAMES, ToolFactory
+from pokemon_agent.tools.memory_tools import MEMORY_WRITE_TOOL_NAMES
 
 logger = logging.getLogger(__name__)
 
 
 class BaseAgent(ABC):
-    """Model-independent agent plumbing: emulator lifecycle, tools, observations, and saving.
+    """Model-independent agent plumbing: emulator lifecycle, tools, observations, L0/L1/L2 memory, and saving.
 
     Subclasses implement `run` and choose their tools with `tool_names` (None selects DEFAULT_TOOL_NAMES).
     """
@@ -44,29 +35,28 @@ class BaseAgent(ABC):
         run: RunStore | None = None,
         resume: bool = False,
         text_map: bool = True,
+        stitched_map: bool = False,
     ):
-        """Initialize the emulator and tools.
+        """Initialize the emulator, SQLite memory store, and tools.
 
         Args:
             rom_path: Path to the ROM file
             headless: Whether to run without display
             sound: Whether to enable sound
             save_every: Number of steps between save_state() calls
-            load_state: Path to a saved state file to load; its memory snapshot is restored if one exists
+            load_state: Path to a saved state file to load; its memory DB snapshot is restored if one exists
             observer: Hub that streams the run to the observer page, if enabled
-            run: Run folder for durable checkpoints (game, memory, conversation); None saves to saved_games/
+            run: Run folder for durable checkpoints (game, memory.db, conversation); None saves to saved_games/
             resume: Restore the run's latest checkpoint instead of starting fresh
             text_map: Include the text-based map of the screen in each step's game state
+            stitched_map: Enable the optional Pokemon-specific `stitched_map` tool (disabled by default)
         """
         self.observer = observer
         self.run_store = run
         self.text_map = text_map
+        self.stitched_map = stitched_map
         self._tool_calls = 0
         self.steps_completed = 0
-        # For the turn message's notices (main agent only): failed note writes not yet redone, path -> (turn, tool),
-        # and the turn the conversation was last condensed while the notes haven't been viewed since (None: viewed).
-        self._failed_writes: dict[str, tuple[int, str]] = {}
-        self._condensed_unviewed: int | None = None
         self.resume_checkpoint: Path | None = None
         # Who is acting, added to observer events: None for the main agent, "helper" while a subagent helper works.
         self.actor: str | None = None
@@ -75,14 +65,14 @@ class BaseAgent(ABC):
 
         self.running = True
         self.save_every = save_every
-        memory_root = str(run.memory_dir) if run else MEMORY_DIR
+        db_path = run.memory_db if run else Path(DEFAULT_DB_NAME)
 
         if resume:
             if not run or not (checkpoint := run.latest_checkpoint()):
                 raise RuntimeError(f"Nothing to resume: {run.root if run else 'no run'} has no complete checkpoint")
             info = json.loads((checkpoint / "checkpoint.json").read_text())
             self.emulator.load_state(checkpoint / "game.state", validate=False)
-            reset_memory(restore_from=str(checkpoint / "memories"), root=memory_root)
+            self._restore_memory_db(checkpoint / "memory.db", db_path)
             self.steps_completed = info["step"]
             self._tool_calls = info.get("tool_calls", 0)
             self.resume_checkpoint = checkpoint
@@ -97,10 +87,14 @@ class BaseAgent(ABC):
                 raise RuntimeError(f"Could not load saved state: {e}")
 
         if not resume:
-            # Only replace memory once the saved state has loaded, so a failed start leaves existing memory untouched.
-            self._start_memory(load_state, memory_root)
-        self.memory = MemoryStore(memory_root)
-        self.tool_factory = ToolFactory(self.emulator, self.tool_names, memory=self.memory)
+            self._start_memory(load_state, db_path)
+        self.memory = MemoryStore(db_path)
+        self.memory.turn = self.steps_completed + 1
+
+        effective_tools = list(DEFAULT_TOOL_NAMES if self.tool_names is None else self.tool_names)
+        if self.stitched_map and "stitched_map" not in effective_tools:
+            effective_tools.append("stitched_map")
+        self.tool_factory = ToolFactory(self.emulator, effective_tools, memory=self.memory)
         for tool in self.tool_factory.tools.values():
             tool.emit = self.emit
 
@@ -115,12 +109,11 @@ class BaseAgent(ABC):
             self.observer.publish(kind, **data)
 
     def run_tool(self, name: str, tool_input: dict, factory: ToolFactory | None = None) -> str | ToolOutput:
-        """Execute a tool (from the agent's own tools unless `factory` is given), reporting it to the observer."""
+        """Execute a tool (from the agent's own tools unless `factory` is given), reporting to observer and L2 log."""
         self._tool_calls += 1
         call_id = self._tool_calls
         shown = tool_input
         if isinstance(narration := tool_input.get("narration"), str):
-            # A game action's narration is the model speaking to viewers: show it as its dialogue, before the action.
             if narration.strip():
                 self.emit("thought", text=narration.strip(), narration=True, step=self.steps_completed + 1)
             shown = {key: value for key, value in tool_input.items() if key != "narration"}
@@ -128,86 +121,96 @@ class BaseAgent(ABC):
         try:
             result = (factory or self.tool_factory).execute_tool(name, tool_input)
         except Exception as e:
-            self.emit("tool_result", id=call_id, result=f"{type(e).__name__}: {e}", ok=False)
+            err = f"{type(e).__name__}: {e}"
+            self.emit("tool_result", id=call_id, result=err, ok=False)
+            if self.actor is None:
+                self.memory.append_event(
+                    "tool",
+                    name=name,
+                    text=err,
+                    payload={"call_id": call_id, "args": shown},
+                    ok=False,
+                )
             raise
         text = result.text if isinstance(result, ToolOutput) else result
-        # The observer shows any images exactly as the model receives them (base64 PNGs).
+        ok = not isinstance(result, ToolError)
         images = {"images": result.images} if isinstance(result, ToolOutput) and result.images else {}
-        self.emit("tool_result", id=call_id, result=text, ok=not isinstance(result, ToolError), **images)
-        if name in MEMORY_TOOL_SPECS and name not in ("view", "list"):
-            self.publish_memory()
+        self.emit("tool_result", id=call_id, result=text, ok=ok, **images)
         if self.actor is None:
-            self._track_notes(name, tool_input, ok=not isinstance(result, ToolError))
+            seq = self.memory.append_event(
+                "tool",
+                name=name,
+                text=str(text),
+                payload={"call_id": call_id, "args": shown},
+                ok=ok,
+            )
+            if isinstance(result, ToolOutput) and result.images:
+                for idx, img_b64 in enumerate(result.images):
+                    self.memory.add_asset(
+                        base64.standard_b64decode(img_b64),
+                        mime_type="image/png",
+                        event_seq=seq,
+                        meta={"role": "tool_output", "tool": name, "index": idx},
+                    )
+        if name in MEMORY_WRITE_TOOL_NAMES:
+            self.publish_memory()
         return result
 
-    def _track_notes(self, name: str, tool_input: dict, ok: bool):
-        path = tool_input.get("path")
-        if not isinstance(path, str):
-            return
-        if name == "view" and ok and not path.lower().endswith(".png"):
-            self._condensed_unviewed = None
-        elif name in NOTE_WRITE_TOOLS:
-            if ok:
-                self._failed_writes.pop(path, None)
-            else:
-                self._failed_writes[path] = (self.steps_completed + 1, name)
-
-    def notes_condensed(self):
-        """The conversation was just condensed: until a note is viewed, the turn message says so."""
-        self._condensed_unviewed = self.steps_completed + 1
-
-    def notices(self) -> list[str]:
-        """Short facts about the model's notes for the turn message, each only when it applies."""
-        turn = self.steps_completed + 1
-        lines = []
-        note_turns = self.memory.note_turns()
-        if self._condensed_unviewed is not None and note_turns:
-            lines.append(NOTICE_UNVIEWED.format(turn=self._condensed_unviewed))
-        for path, (failed_turn, tool) in sorted(self._failed_writes.items(), key=lambda item: item[1]):
-            if turn - failed_turn > FAILED_WRITE_NOTICE_TURNS:
-                del self._failed_writes[path]  # (a write the model chose not to redo shouldn't nag forever)
-                continue
-            lines.append(NOTICE_FAILED_WRITE.format(tool=tool, path=path, turn=failed_turn))
-        newest = max(note_turns.values(), default=None)
-        ago = turn - newest if newest is not None else turn - 1
-        if ago >= NOTES_STALE_TURNS and ago % NOTES_STALE_EVERY == 0:
-            if newest is None:
-                lines.append(NOTICE_NO_NOTES.format(ago=ago))
-            else:
-                latest = max(note_turns, key=note_turns.get)
-                lines.append(NOTICE_STALE.format(ago=ago, path=latest, turn=newest))
-        return lines
-
     def report_not_run(self, name: str, args, reason: str):
-        """Show the observer a tool call the agent refused to run (the model gets `reason` as its result)."""
+        """Show the observer (and log in L2) a tool call the agent refused to run."""
         self._tool_calls += 1
-        self.emit("tool", id=self._tool_calls, name=name, args=args or {})
-        self.emit("tool_result", id=self._tool_calls, result=reason, ok=False)
+        call_id = self._tool_calls
+        self.emit("tool", id=call_id, name=name, args=args or {})
+        self.emit("tool_result", id=call_id, result=reason, ok=False)
+        if self.actor is None:
+            self.memory.append_event(
+                "tool",
+                name=name,
+                text=reason,
+                payload={"call_id": call_id, "args": args or {}, "not_run": True},
+                ok=False,
+            )
         logger.info(f"[Tool] Not run {name}: {reason}")
 
     @staticmethod
-    def _start_memory(load_state: str | None, memory_root: str):
+    def _restore_memory_db(snapshot: Path, db_path: Path):
+        if snapshot.is_file():
+            MemoryStore.restore_from(snapshot, db_path)
+            logger.info(f"Restored memory database from {snapshot}")
+        else:
+            logger.warning(f"No memory.db snapshot at {snapshot}; starting with empty memory database")
+            BaseAgent._clear_db_files(db_path)
+
+    @staticmethod
+    def _clear_db_files(db_path: Path):
+        for target in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+            if target.exists():
+                target.unlink()
+
+    @staticmethod
+    def _start_memory(load_state: str | None, db_path: Path):
         snapshot = None
         if load_state:
-            # A run checkpoint's game.state keeps its memory beside it; legacy saves use <state>.memories.
-            candidates = [Path(load_state).parent / "memories", Path(f"{load_state}.memories")]
-            snapshot = next((str(c) for c in candidates if c.is_dir()), None)
+            candidates = [Path(load_state).parent / "memory.db", Path(f"{load_state}.memory.db")]
+            snapshot = next((c for c in candidates if c.is_file()), None)
             if not snapshot:
-                logger.warning(f"No memory snapshot for {load_state}; starting with empty memory")
-        reset_memory(restore_from=snapshot, root=memory_root)
+                logger.warning(f"No memory.db snapshot for {load_state}; starting with empty memory database")
         if snapshot:
-            logger.info(f"Restored memory from {snapshot}")
+            MemoryStore.restore_from(snapshot, db_path)
+            logger.info(f"Restored memory database from {snapshot}")
+        else:
+            BaseAgent._clear_db_files(db_path)
 
     def save_state(self):
-        """Checkpoint the run (game, memory, conversation, counters), or save to saved_games/ without a run."""
+        """Checkpoint the run (game, memory.db, conversation, counters), or save to saved_games/ without a run."""
         if not self.run_store:
             for state_path in self.emulator.save_state():
-                snapshot_memory(f"{state_path}.memories")
+                self.memory.snapshot_to(f"{state_path}.memory.db")
             return
 
         def write(directory: Path) -> dict:
             self.emulator.save_state_to(directory / "game.state")
-            copy_tree(self.run_store.memory_dir, directory / "memories")
+            self.memory.snapshot_to(directory / "memory.db")
             (directory / "agent").mkdir()
             self.write_agent_state(directory / "agent")
             return {
@@ -238,19 +241,18 @@ class BaseAgent(ABC):
         """Restore the agent's conversation state from a checkpoint; subclasses override."""
 
     def publish_memory(self):
-        """Show the observer the current memory files."""
-        self.emit("memory", listing=self.memory.listing(), updated=self.memory.file_times())
+        """Show the observer the current L0/L1 notes and memory store stats."""
+        snapshot = self.memory.observer_snapshot()
+        self.emit("memory", **snapshot)
 
     @staticmethod
-    def game_state_sections(observation: GameObservation, memory_listing: str | None = None) -> list[str]:
-        """Text describing the game state and memory, shared by every agent's step message."""
+    def game_state_sections(observation: GameObservation, l0_memory: str | None = None) -> list[str]:
+        """Text describing L0 working memory and the current observation, shared by every agent's step message."""
         sections = []
+        if l0_memory is not None:
+            sections.append(f"\n{l0_memory}")
         if observation.memory_info:
             sections.append(f"\nGame state information from memory:\n{json.dumps(observation.memory_info, indent=2)}")
-        if memory_listing is not None:
-            sections.append(
-                "\nFiles in your memory directory (read them with the view tool):\n" + (memory_listing or "(empty)")
-            )
         if observation.collision_map:
             sections.append(f"\nText-based map:\n{observation.collision_map}")
         return sections
@@ -260,18 +262,28 @@ class BaseAgent(ABC):
         """Run the agent for up to num_steps steps and return the number of steps completed."""
 
     def observe(self) -> GameObservation:
-        """Get the annotated screenshot and game state after an action."""
+        """Get the annotated screenshot and game state after an action, and append the observation to L2."""
         self.memory.turn = self.steps_completed + 1
-        self.publish_memory()
         self.emulator.wait_for_screen_wipe()
         collision_map = self.emulator.get_collision_map() if self.text_map else None
         screenshot = self.emulator.get_screenshot()
         screenshot_b64 = get_screenshot_base64(self.emulator, screenshot)
         memory_info, location, coords = self.emulator.get_state_from_memory()
         self.emit("state", state=memory_info)
-        # save_screenshot stores this turn's screenshot exactly as the model sees it, with where it was taken.
-        self.memory.screenshot = base64.standard_b64decode(screenshot_b64)
-        self.memory.place = f"{location} ({coords[0]},{coords[1]})" if location and coords else location
+
+        seq = self.memory.append_event(
+            "observation",
+            name="state",
+            text=collision_map or "",
+            payload={"state": memory_info, "text_map": collision_map},
+        )
+        self.memory.add_asset(
+            base64.standard_b64decode(screenshot_b64),
+            mime_type="image/png",
+            event_seq=seq,
+            meta={"role": "observation", "location": location, "coords": list(coords) if coords else None},
+        )
+        self.publish_memory()
 
         logger.info("[Memory State after action]")
         logger.info(memory_info)
@@ -288,6 +300,7 @@ class BaseAgent(ABC):
             self.save_state()
 
     def stop(self):
-        """Stop the agent."""
+        """Stop the agent and close the memory database."""
         self.running = False
         self.emulator.stop()
+        self.memory.close()

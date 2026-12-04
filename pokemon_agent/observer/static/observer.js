@@ -50,6 +50,7 @@ const ui = {
   badgeCount: $("badge-count"),
   memoryFiles: $("memory-files"),
   memoryEmpty: $("memory-empty"),
+  memoryStats: $("memory-stats"),
   memoryReader: $("memory-reader"),
   memoryCurrent: $("memory-current"),
   memoryFollow: $("memory-follow"),
@@ -69,12 +70,12 @@ const run = {
   tools: new Map(),
   latestThought: null,
   follow: true,
-  memory: { selected: null, followModel: true, reason: null, activity: new Map(), listing: "", updated: {} },
+  memory: { selected: null, followModel: true, reason: null, activity: new Map(), notes: [], stats: {} },
 };
 
 const MEMORY_ACTIONS = {
-  view: "READ", create: "WROTE", edit: "EDITED", insert: "ADDED TO", delete: "DELETED", rename: "MOVED",
-  save_screenshot: "SAVED",
+  note_set: "SAVED",
+  note_remove: "REMOVED",
 };
 
 // ---------- formatting ----------
@@ -98,15 +99,13 @@ function narrate(name, args, who = agentName()) {
   switch (name) {
     case "press_buttons": return `${who} pressed ${(args.buttons || []).join(", ").toUpperCase()}!`;
     case "on_screen_keyboard_input": return `${who} typed "${args.text}".`;
-    case "view": return `${who} read ${args.path}.`;
-    case "list": return `${who} listed ${args.path || "/memories"}.`;
-    case "save_screenshot": return `${who} saved a screenshot to ${args.path}.`;
-    case "history": return `${who} searched its history${args.query ? ` for "${args.query}"` : ""}.`;
-    case "create": return `${who} wrote ${args.path}.`;
-    case "edit": return `${who} updated ${args.path}.`;
-    case "insert": return `${who} added to ${args.path}.`;
-    case "delete": return `${who} deleted ${args.path}.`;
-    case "rename": return `${who} moved ${args.old_path} to ${args.new_path}.`;
+    case "memory_describe": return `${who} inspected its memory schema.`;
+    case "memory_search": return `${who} searched memory${args.query ? ` for "${args.query}"` : ""}.`;
+    case "memory_query": return `${who} queried its event log with SQL.`;
+    case "memory_view_asset": return `${who} viewed a stored asset.`;
+    case "note_set": return `${who} saved note ${args.key}${args.pinned ? " (pinned)" : ""}.`;
+    case "note_remove": return `${who} removed note ${args.key}.`;
+    case "stitched_map": return `${who} stitched the map${args.location ? ` of ${args.location}` : ""}.`;
     case "subagent": return `${who} asked a helper for an analysis.`;
     case "objective": return `${who} set its objective: ${args.short_term ?? args.goal}`;
     case "trigger_compaction": return `${who} asked to condense its history.`;
@@ -746,41 +745,40 @@ const relativeTime = (t) => {
   return `${Math.floor(seconds / 86400)}d ago`;
 };
 
-function renderMemory(listing = run.memory.listing, updated = run.memory.updated) {
-  run.memory.listing = listing;
-  run.memory.updated = updated || {};
-  const rows = String(listing || "").split("\n").map((line) => line.trim()).filter(Boolean).map((line) => {
-    const [size, path] = line.split(/\s+/);
-    return { size: Number(size), path };
-  });
-  ui.memoryEmpty.hidden = rows.length > 0;
-  ui.memoryFiles.replaceChildren(...rows.map(({ size, path }) => {
+function renderMemory(notes = run.memory.notes, stats = run.memory.stats) {
+  run.memory.notes = Array.isArray(notes) ? notes : [];
+  run.memory.stats = stats || {};
+  const pinnedCount = run.memory.notes.filter((n) => n.pinned).length;
+  const evCount = run.memory.stats.events ?? 0;
+  if (ui.memoryStats) {
+    ui.memoryStats.textContent = `${pinnedCount} L0 · ${run.memory.notes.length} notes · ${evCount.toLocaleString()} events`;
+  }
+  ui.memoryEmpty.hidden = run.memory.notes.length > 0;
+  ui.memoryFiles.replaceChildren(...run.memory.notes.map((note) => {
     const item = el("li");
-    if (path.endsWith("/")) {
-      item.append(el("span", "memory__dir", path));
-      return item;
-    }
-    const activity = run.memory.activity.get(path);
+    const activity = run.memory.activity.get(note.key);
     const button = el("button", "memory__file");
     button.type = "button";
-    button.dataset.path = path;
+    button.dataset.path = note.key;
     const name = el("span");
     name.append(icon("i-cursor", "cursor"));
-    if (path.toLowerCase().endsWith(".png")) name.append(icon("i-photo", "memory__photo"));
-    name.append(el("span", "", path));
-    const modified = run.memory.updated[path];
-    const updatedLabel = el("span", "memory__updated", modified ? `updated ${relativeTime(modified)}` : "");
-    if (modified) updatedLabel.title = `Last updated ${new Date(modified * 1000).toLocaleString()}`;
+    name.append(el("span", "", `${note.pinned ? "[L0] " : ""}${note.key}`));
+    const updatedLabel = el(
+      "span",
+      "memory__updated",
+      note.updated_ts ? `t${note.updated_turn} · ${relativeTime(note.updated_ts)}` : `t${note.updated_turn}`,
+    );
+    if (note.updated_ts) updatedLabel.title = `Turn ${note.updated_turn} · ${new Date(note.updated_ts * 1000).toLocaleString()}`;
     button.append(
       name,
       el("span", "memory__activity", activity ? `${activity.action} ${relativeTime(activity.t)}` : ""),
       updatedLabel,
-      el("span", "memory__size", `${size} B`),
+      el("span", "memory__size", `${note.size} ch`),
     );
-    if (path === run.memory.selected) button.setAttribute("aria-current", "true");
+    if (note.key === run.memory.selected) button.setAttribute("aria-current", "true");
     button.addEventListener("click", () => {
       run.memory.followModel = false;
-      openMemory(path, "YOU OPENED");
+      openMemory(note.key, "YOU OPENED");
     });
     item.append(button);
     return item;
@@ -790,42 +788,28 @@ setInterval(() => renderMemory(), 10_000);
 
 function noteMemoryActivity(event) {
   const action = MEMORY_ACTIONS[event.name];
-  const path = event.name === "rename" ? event.args?.new_path : event.args?.path;
-  if (!action || !path || path.endsWith("/") || path === "/memories") return;
-  run.memory.activity.set(path, { action, t: event.t });
+  const key = event.args?.key;
+  if (!action || !key) return;
+  run.memory.activity.set(key, { action, t: event.t });
   renderMemory();
-  if (run.memory.followModel && event.name !== "delete") openMemory(path, `MODEL ${action}`);
+  if (run.memory.followModel && event.name !== "note_remove") openMemory(key, `MODEL ${action}`);
 }
 
-async function openMemory(path, reason) {
-  const changed = path !== run.memory.selected;
-  run.memory.selected = path;
+async function openMemory(key, reason) {
+  const changed = key !== run.memory.selected;
+  run.memory.selected = key;
   run.memory.reason = reason;
   for (const button of ui.memoryFiles.querySelectorAll("button")) {
-    button.toggleAttribute("aria-current", button.dataset.path === path);
-    if (button.dataset.path === path) button.setAttribute("aria-current", "true");
+    button.toggleAttribute("aria-current", button.dataset.path === key);
+    if (button.dataset.path === key) button.setAttribute("aria-current", "true");
   }
   ui.memoryReader.hidden = false;
-  ui.memoryCurrent.replaceChildren(el("b", "", reason), document.createTextNode(path));
+  ui.memoryCurrent.replaceChildren(el("b", "", reason), document.createTextNode(key));
   ui.memoryFollow.hidden = run.memory.followModel;
   try {
-    if (path.toLowerCase().endsWith(".png")) {
-      // Reload when the file changes (a screenshot can be deleted and saved again under the same path), and when the
-      // first request came too early (the model's call is shown before the file is written).
-      const version = String(run.memory.updated[path] ?? "");
-      const shown = ui.memoryView.querySelector("img");
-      if (changed || !shown || shown.dataset.version !== version) {
-        const image = el("img", "memory__image");
-        image.src = `/memory?path=${encodeURIComponent(path)}&v=${encodeURIComponent(version)}`;
-        image.alt = `Screenshot ${path}`;
-        image.dataset.version = version;
-        ui.memoryView.replaceChildren(image);
-      }
-      return;
-    }
-    const response = await fetch(`/memory?path=${encodeURIComponent(path)}`);
+    const response = await fetch(`/memory?key=${encodeURIComponent(key)}`);
     const text = await response.text();
-    if (text !== ui.memoryView.textContent || changed || ui.memoryView.querySelector("img")) {
+    if (text !== ui.memoryView.textContent || changed) {
       ui.memoryView.textContent = text;
       if (!reducedMotion.matches) {
         ui.memoryView.classList.remove("is-fresh");
@@ -834,7 +818,7 @@ async function openMemory(path, reason) {
       }
     }
   } catch {
-    ui.memoryView.textContent = "Couldn't load this file. The run may have ended.";
+    ui.memoryView.textContent = "Couldn't load this note. The run may have ended.";
   }
 }
 
@@ -864,7 +848,7 @@ function applySnapshot(snapshot) {
   renderRun(snapshot.run || {});
   renderState(snapshot.state);
   run.memory.activity.clear();
-  renderMemory(snapshot.memory, snapshot.memoryUpdated);
+  renderMemory(snapshot.memoryNotes, snapshot.memoryStats);
   audio.sampleRate = snapshot.audioSampleRate || audio.sampleRate;
   drawFrame(snapshot.frame);
 
@@ -920,7 +904,7 @@ function handle(event, options = { live: true }) {
       break;
     case "state": renderState(event.state); break;
     case "memory":
-      renderMemory(event.listing, event.updated);
+      renderMemory(event.notes, event.stats);
       if (run.memory.selected) openMemory(run.memory.selected, run.memory.reason);
       break;
     case "usage": $("run-tokens").textContent = `${formatTokens(event.input)} in`; break;

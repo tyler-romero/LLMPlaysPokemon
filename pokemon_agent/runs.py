@@ -1,12 +1,12 @@
-"""Durable runs: a run folder holding atomic checkpoints of the game, memory, conversation, and counters.
+"""Durable runs: a run folder holding atomic checkpoints of the game, memory DB, conversation, and counters.
 
 Layout:
     runs/<run-id>/
         run.json                  # agent, model, and settings the run was started with
         latest                    # name of the newest complete checkpoint
         events.jsonl              # observer event history
-        memories/                 # live /memories directory
-        checkpoints/<step>/       # game.state, memories/, agent/, checkpoint.json
+        memory.db                 # live SQLite L0/L1/L2 memory database
+        checkpoints/<step>/       # game.state, memory.db, agent/, checkpoint.json
 """
 
 import json
@@ -40,8 +40,8 @@ class RunStore:
         return self.root.name
 
     @property
-    def memory_dir(self) -> Path:
-        return self.root / "memories"
+    def memory_db(self) -> Path:
+        return self.root / "memory.db"
 
     @property
     def events_path(self) -> Path:

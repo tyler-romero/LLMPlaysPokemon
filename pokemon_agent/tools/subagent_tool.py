@@ -6,14 +6,13 @@ from pokemon_agent.tools.base import Tool, ToolError
 class SubagentTool(Tool):
     name = "subagent"
     description = (
-        "Ask a helper to analyze something for you; its answer comes back as this tool's result, within your turn. "
-        "The helper is the same kind of model as you but starts fresh: it gets only your task, the current "
-        "screenshot and game state, and your memory file list. It can read your memory files and search your "
-        "history (including old screenshots), but it can't play the game or change anything. It doesn't end your "
-        "turn and uses no game turns, so it is cheap compared with game actions, and only its answer enters your "
-        "context, however much it reads. Use it often: whenever you aren't making clear progress, before a long or "
-        "risky plan, after a surprising result, or when unsure what to do next. "
-        "Write the task as a question or goal."
+        "Ask a read-only helper to forage through the memory database for you; its answer comes back as this tool's "
+        "result within your turn. The helper is the same kind of model as you but starts fresh: it gets your task, "
+        "the current screenshot and game state, and your L0 pinned notes. It can inspect the database schema, run "
+        "FTS5 searches and read-only SQL queries over `events`, `notes`, `episodes`, and `assets`, and view past "
+        "screenshots, but it can't play or modify notes. It uses no game turns and keeps intermediate search output "
+        "out of your context. Use it whenever you want multi-hop analysis, a fresh sanity check on your beliefs, or "
+        "a grounded audit of past turns. Write the task as an open question or goal."
     )
     parameters = {
         "type": "object",

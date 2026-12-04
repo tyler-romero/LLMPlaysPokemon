@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from pokemon_agent.memory.store import MemoryImage, MemoryStore
+from pokemon_agent.memory.store import MemoryStore
 from pokemon_agent.observer.hub import ObserverHub
 
 logger = logging.getLogger(__name__)
@@ -37,7 +37,9 @@ def _make_handler(hub: ObserverHub, memory: MemoryStore):
             if url.path == "/events":
                 self._stream_events()
             elif url.path == "/memory":
-                self._memory_file(parse_qs(url.query).get("path", [""])[0])
+                qs = parse_qs(url.query)
+                key = (qs.get("key") or qs.get("path") or [""])[0]
+                self._memory_note(key)
             else:
                 self._static(url.path)
 
@@ -58,12 +60,9 @@ def _make_handler(hub: ObserverHub, memory: MemoryStore):
             content_type = CONTENT_TYPES.get(target.suffix, "application/octet-stream")
             self._send(HTTPStatus.OK, target.read_bytes(), content_type)
 
-        def _memory_file(self, path: str):
-            result = memory.execute("view", {"path": path}, full=True)
-            if isinstance(result, MemoryImage):
-                self._send(HTTPStatus.OK, result.png, "image/png")
-            else:
-                self._send(HTTPStatus.OK, result.encode(), "text/plain; charset=utf-8")
+        def _memory_note(self, key: str):
+            text = memory.render_note_for_observer(key)
+            self._send(HTTPStatus.OK, text.encode(), "text/plain; charset=utf-8")
 
         def _stream_events(self):
             subscriber, snapshot = hub.subscribe()

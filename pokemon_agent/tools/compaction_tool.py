@@ -7,13 +7,11 @@ class TriggerCompactionTool(Tool):
     name = "trigger_compaction"
     description = (
         "Condense your conversation history now instead of waiting for it to happen automatically. It takes effect "
-        "when this turn ends, and your next turn starts from the summary. How it works: the same kind of model as you "
-        "reads the whole conversation and writes a structured summary of it (an overview, what happened, the work "
-        "done, technical details, important files, and next steps), and that summary replaces the earlier messages, "
-        "including their screenshots. Details it leaves out drop out of your context. Your instructions, tools, and "
-        "memory files are unchanged, and 'history' still holds every past turn. Automatic compaction works the same "
-        "way when your context reaches the threshold shown in each turn's message. Write anything you need to keep to "
-        "memory first. It doesn't end your turn."
+        "when this turn ends, and your next turn starts from the summary. That summary is also recorded as an L1 "
+        "`episodes` row in the memory database. Your pinned L0 notes stay injected across compaction, and the "
+        "lossless L2 `events` log (including all past screenshots in `assets`) remains fully queryable with "
+        "`memory_search`, `memory_query`, and `memory_view_asset`. Update any L0 pinned notes you want immediately "
+        "in view first. It doesn't end your turn."
     )
     parameters = {
         "type": "object",

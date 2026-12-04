@@ -43,8 +43,8 @@ class ObserverHub:
         self._seq = 0
         self.run: dict[str, Any] = {}
         self.state: dict[str, Any] = {}
-        self.memory_listing: str = ""
-        self.memory_updated: dict[str, float] = {}
+        self.memory_notes: list[dict[str, Any]] = []
+        self.memory_stats: dict[str, Any] = {}
         self.objective: dict[str, Any] | None = None  # the model's latest objective (long, medium, and short term), with its turn
         self.log: deque[dict] = deque(maxlen=LOG_HISTORY)
         # Per-tool totals for the whole run: {name: {"calls", "failed", "last" (turn of the latest call)}}.
@@ -117,8 +117,8 @@ class ObserverHub:
         elif kind == "state":
             self.state = data["state"]
         elif kind == "memory":
-            self.memory_listing = data["listing"]
-            self.memory_updated = data.get("updated") or {}
+            self.memory_notes = data.get("notes") or []
+            self.memory_stats = data.get("stats") or {}
         elif kind == "tool":
             stats = self.tool_stats.setdefault(data["name"], {"calls": 0, "failed": 0, "last": 0})
             stats["calls"] += 1
@@ -156,8 +156,8 @@ class ObserverHub:
                 "t": time.time(),
                 "run": self.run,
                 "state": self.state,
-                "memory": self.memory_listing,
-                "memoryUpdated": self.memory_updated,
+                "memoryNotes": self.memory_notes,
+                "memoryStats": self.memory_stats,
                 "objective": self.objective,
                 "log": list(self.log),
                 # Copied under the lock, so the totals match this snapshot's seq even as later tool events arrive.

@@ -46,13 +46,15 @@ It plays with these tools:
 
 - **`press_buttons`** presses a sequence of buttons and reports where each press left the player.
 - **`on_screen_keyboard_input`** types a name when the game asks for one.
-- **Memory tools** (`view`, `list`, `create`, `edit`, `insert`, `delete`, `rename`, `save_screenshot`) work on a
-  private `/memories` folder that the model organizes however it likes.
-- **`history`** searches the model's own past turns. It can also show old screenshots, list the summaries that the
-  conversation was condensed into, and stitch every screen it has seen of a place into one map.
-- **`subagent`** asks a helper to analyze the notes and history and report back. The helper can read but not play.
+- **SQLite memory tools** (`memory_describe`, `memory_search`, `memory_query`, `memory_view_asset`, `note_set`,
+  `note_remove`) give both agents a domain-agnostic L0/L1/L2 hierarchy over an immutable SQLite event log (`memory.db`):
+  lossless `events` + `assets` (L2) queried with FTS5 and read-only SQL, compaction `episodes` + unpinned `notes` (L1),
+  and size-capped pinned `notes` (L0) injected into every turn across compaction.
+- **`subagent`** asks a read-only helper to forage through the memory database and report back without using game turns.
 - **`objective`** records the model's current goals for people watching.
 - **`trigger_compaction`** lets the model condense its own conversation when it gets cluttered.
+- **`stitched_map`** (optional, off by default; enable with `--stitched-map`) stitches every observed text map of a
+  location into one map.
 
 The model must narrate each button press for viewers. A turn ends after a game action, so the model always looks
 at a fresh screenshot before it acts again.
@@ -86,6 +88,7 @@ uv run pokemon-agent --resume runs/<run folder> --steps 5000
 | `--save-every` | Steps between checkpoints (default 10) |
 | `--load-state` | Start a new run from a saved PyBoy state |
 | `--no-text-map` | Leave the text map out of the game state |
+| `--stitched-map` | Enable the optional `stitched_map` tool (default off) |
 | `--display`, `--sound` | Show the emulator window, with sound |
 | `--rom` | Path to the ROM (default `pokemon.gb`) |
 
@@ -97,9 +100,9 @@ Everything is in the `pokemon_agent` package:
 
 - `game/` wraps the emulator and reads the game state from memory. It knows nothing about language models.
 - `tools/` holds the tools that the model can call.
-- `memory/` stores the `/memories` folder.
+- `memory/` implements the domain-agnostic SQLite L0/L1/L2 `MemoryStore`.
 - `agents/` has the two agents and all the prompts.
-- `history.py` and `history_map.py` index a run's log for the `history` tool.
+- `history_map.py` builds stitched maps for the optional `stitched_map` tool.
 - `observer/` serves the live page.
 - `runs.py` writes and reads checkpoints.
 - `cli.py` is the command line, and `config.py` holds each agent's settings.

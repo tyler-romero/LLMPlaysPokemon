@@ -1,672 +1,899 @@
-"""File-based memory exposed through tools shaped like GitHub Copilot's built-in file tools.
+"""Domain-agnostic three-tier agent memory over an immutable SQLite event log.
 
-The model sees a virtual `/memories` directory and uses `view`, `create`, and `edit` (same names and parameters as the
-Copilot built-ins) plus `insert` (like the Copilot editor's insert command), `list`, `delete`, and `rename`. Files
-live under MEMORY_DIR on disk; every path is resolved and checked so the model cannot reach anything outside it.
-`save_screenshot` stores the turn's screenshot as a .png, and `view` returns a .png as an image. The turn each file was
-last written (and where a screenshot was taken) is kept in a hidden META_FILE in the same directory, so checkpoints
-carry it; hidden paths are off limits to the tools.
+Architecture (inspired by *The Bitter Lesson for Agent Memory*):
+* L2 (Event Log): Append-only `events` (+ FTS5 `events_fts`) and binary `assets` — lossless ground truth.
+* L1 (Index): Compaction `episodes` (+ FTS5 `episodes_fts`) and unpinned `notes` (`pinned = 0`, + FTS5 `notes_fts`)
+  with provenance pointers (`source_seqs`) back into `events`.
+* L0 (Hot Cache): Pinned `notes` (`pinned = 1`), strictly size-capped and rendered directly into context on every turn.
+
+This module knows nothing about Pokemon or any specific host environment; domain-specific observations live inside
+`events.payload_json` and are auto-discovered by `describe()`.
 """
 
 import json
 import os
+import re
 import shutil
+import sqlite3
+import threading
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+from urllib.parse import quote
 
-from pokemon_agent.tools.base import ToolError
+DEFAULT_DB_NAME = "memory.db"
+L0_MAX_CHARS = 3_000
+NOTE_MAX_CHARS = 20_000
+MAX_RESULT_CHARS = 20_000
+DEFAULT_QUERY_LIMIT = 100
+MAX_QUERY_LIMIT = 500
+DEFAULT_SEARCH_LIMIT = 20
+MAX_SEARCH_LIMIT = 50
+QUERY_TIMEOUT_SECONDS = 3.0
 
-MEMORY_DIR = "memories"
-VIRTUAL_ROOT = "/memories"
-MAX_FILE_BYTES = 400_000  # per text file, UTF-8 encoded
-# One `view` shows at most this much; past it, the Copilot SDK would write the result to a temp file the model can't
-# open (LargeToolOutputConfig: 50KB by default), so long files are read in parts with view_range.
-MAX_VIEW_CHARS = 20_000
-META_FILE = ".meta.json"
-MAX_SCREENSHOTS = 30
-
-_PATHS_NOTE = f"* Paths must start with {VIRTUAL_ROOT}"
-
-MEMORY_TOOL_SPECS: dict[str, dict] = {
-    "view": {
-        "description": (
-            "View the contents of a file in your memory directory.\n"
-            f"* Your notes in {VIRTUAL_ROOT} persist while your conversation history is periodically condensed.\n"
-            "* Returns a text file's text, or shows a saved screenshot (.png) as an image. To see which files exist, "
-            "use `list`.\n"
-            f"{_PATHS_NOTE}\n"
-            f"* A long file is shown {MAX_VIEW_CHARS:,} characters at a time, cut at a line break; the result says "
-            "which lines it showed and where to continue with `view_range`."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": f"Existing file's path under {VIRTUAL_ROOT}."},
-                "view_range": {
-                    "type": "array",
-                    "items": {"type": "integer"},
-                    "description": "Optional 1-based inclusive line range. [start,-1] reads through EOF. "
-                    "Use it to read a long file in parts.",
-                },
-            },
-            "required": ["path"],
-        },
-    },
-    "list": {
-        "description": (
-            "List the files and directories in your memory directory, like `ls`.\n"
-            "* Shows every entry under the path (all levels): text files with their size in characters and the turn "
-            "they were last updated, screenshots with the turn and place they were saved. Use it to spot missing or "
-            "stale notes.\n"
-            f"{_PATHS_NOTE}"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": f"Directory under {VIRTUAL_ROOT} to list; defaults to {VIRTUAL_ROOT}.",
-                },
-            },
-        },
-    },
-    "save_screenshot": {
-        "description": (
-            "Save this turn's screenshot, exactly as you see it (grid and labels included), to a .png file in your "
-            "memory directory. View it later with `view` to see it again.\n"
-            "* The location and coordinates where it was taken are recorded with it, since grid labels belong to "
-            "that map\n"
-            "* Cannot be used if the path already exists; delete or rename the old file first\n"
-            "* Missing parent directories are created automatically\n"
-            f"{_PATHS_NOTE}, and must end in .png\n"
-            f"* At most {MAX_SCREENSHOTS} screenshots can be kept; delete ones you no longer need\n"
-            "* Before calling, consider `list` to see the screenshots you already have and choose an unused path"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": f"Path under {VIRTUAL_ROOT} ending in .png."},
-            },
-            "required": ["path"],
-        },
-    },
-    "create": {
-        "description": (
-            "Tool for creating new memory files. Record what you learn as soon as you learn it; to add to an existing "
-            "file, use `insert`.\n"
-            "* Creates a new file with the specified content at the given path\n"
-            "* Cannot be used if the specified path already exists; use `edit` to change an existing file\n"
-            "* Missing parent directories are created automatically\n"
-            f"{_PATHS_NOTE}\n"
-            f"* Keep notes concise and organized: each file holds at most {MAX_FILE_BYTES:,} bytes, and `view` shows a "
-            f"long file {MAX_VIEW_CHARS:,} characters at a time, so split long files by topic\n"
-            "* Before calling, consider `list` (and `view`): the file may already exist, or another file may already "
-            "cover this"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": f"Path under {VIRTUAL_ROOT} of the file to create. File MUST not exist before "
-                    "creating.",
-                },
-                "file_text": {"type": "string", "description": "The content of the file to be created."},
-            },
-            "required": ["path", "file_text"],
-        },
-    },
-    "edit": {
-        "description": (
-            "Tool for making string replacements in memory files. Use it constantly to keep your notes current: "
-            "update or remove outdated information instead of adding contradictions. To add new notes without "
-            "changing existing text, use `insert` instead.\n"
-            "* Replaces exactly one occurrence of `old_str` with `new_str` in the specified file\n"
-            "* When called multiple times in a single response, edits are independently made in the order calls are "
-            "specified\n"
-            "* The `old_str` parameter must match EXACTLY one or more consecutive lines from the original file\n"
-            "* If `old_str` is not unique in the file, replacement will not be performed\n"
-            "* Make sure to include enough context in `old_str` to make it unique\n"
-            "* Before calling, `view` the file (or the lines you are changing) and copy `old_str` from what it says "
-            "now. If the match fails, the error says where it broke down\n"
-            f"{_PATHS_NOTE}"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": f"Path under {VIRTUAL_ROOT} of the file to edit. File MUST exist to edit.",
-                },
-                "old_str": {
-                    "type": "string",
-                    "description": "The string in the file to replace. Leading and ending whitespaces from file "
-                    "content should be preserved!",
-                },
-                "new_str": {
-                    "type": "string",
-                    "description": "The new string to replace old_str with. Use an empty string to delete old_str.",
-                },
-            },
-            "required": ["path", "old_str", "new_str"],
-        },
-    },
-    "insert": {
-        "description": (
-            "Insert text into an existing memory file without having to match its current text. Use it whenever "
-            "you have something new to record: a discovery, a test and its result, a change of plan.\n"
-            "* `insert_line` -1 (the default) adds `new_str` at the end of the file, 0 at the top, and N after line "
-            "N (line 1 is the first line; use `view` with `view_range` to find line numbers)\n"
-            "* `new_str` is inserted as whole lines\n"
-            "* Before calling, consider `view` on the file, so the new lines don't repeat or contradict what is "
-            "already there and land where you mean\n"
-            f"{_PATHS_NOTE}"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": f"Path under {VIRTUAL_ROOT} of an existing file."},
-                "new_str": {"type": "string", "description": "The text to insert, as one or more lines."},
-                "insert_line": {
-                    "type": "integer",
-                    "description": "Insert after this line: -1 for the end of the file (default), 0 for the top.",
-                },
-            },
-            "required": ["path", "new_str"],
-        },
-    },
-    "delete": {
-        "description": (
-            "Delete a memory file or directory that is no longer useful.\n"
-            f"{_PATHS_NOTE}\n"
-            f"* {VIRTUAL_ROOT} itself cannot be deleted\n"
-            "* Before calling, consider `view` (or `list` for a directory) to make sure it is the right path and "
-            "nothing in it is still needed"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": f"Path under {VIRTUAL_ROOT} to delete."},
-            },
-            "required": ["path"],
-        },
-    },
-    "rename": {
-        "description": (
-            "Move or rename a memory file or directory.\n"
-            f"{_PATHS_NOTE}\n"
-            "* The destination must not already exist; missing parent directories are created automatically\n"
-            "* Before calling, consider `list` to check the current path and that the new one is free"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "old_path": {"type": "string", "description": f"Current path under {VIRTUAL_ROOT}."},
-                "new_path": {"type": "string", "description": f"New path under {VIRTUAL_ROOT}."},
-            },
-            "required": ["old_path", "new_path"],
-        },
-    },
+_ALLOWED_READONLY_ACTIONS = {
+    sqlite3.SQLITE_SELECT,
+    sqlite3.SQLITE_READ,
+    sqlite3.SQLITE_FUNCTION,
 }
+if hasattr(sqlite3, "SQLITE_RECURSIVE"):
+    _ALLOWED_READONLY_ACTIONS.add(sqlite3.SQLITE_RECURSIVE)
+
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS events (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    turn         INTEGER NOT NULL,
+    ts           REAL NOT NULL,
+    kind         TEXT NOT NULL,
+    name         TEXT,
+    text         TEXT NOT NULL DEFAULT '',
+    payload_json TEXT,
+    ok           INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_events_turn ON events(turn);
+CREATE INDEX IF NOT EXISTS idx_events_kind_name ON events(kind, name);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+    kind,
+    name,
+    text,
+    payload_json,
+    content='events',
+    content_rowid='seq',
+    tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS events_ai AFTER INSERT ON events BEGIN
+    INSERT INTO events_fts(rowid, kind, name, text, payload_json)
+    VALUES (new.seq, new.kind, COALESCE(new.name, ''), new.text, COALESCE(new.payload_json, ''));
+END;
+
+CREATE TABLE IF NOT EXISTS assets (
+    asset_id   TEXT PRIMARY KEY,
+    event_seq  INTEGER REFERENCES events(seq),
+    turn       INTEGER NOT NULL,
+    ts         REAL NOT NULL,
+    mime_type  TEXT NOT NULL,
+    meta_json  TEXT,
+    data       BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_assets_turn ON assets(turn);
+CREATE INDEX IF NOT EXISTS idx_assets_event_seq ON assets(event_seq);
+
+CREATE TABLE IF NOT EXISTS episodes (
+    episode_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    start_turn   INTEGER NOT NULL,
+    end_turn     INTEGER NOT NULL,
+    start_seq    INTEGER NOT NULL,
+    end_seq      INTEGER NOT NULL,
+    ts           REAL NOT NULL,
+    title        TEXT NOT NULL DEFAULT '',
+    summary      TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
+    title,
+    summary,
+    content='episodes',
+    content_rowid='episode_id',
+    tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS episodes_ai AFTER INSERT ON episodes BEGIN
+    INSERT INTO episodes_fts(rowid, title, summary)
+    VALUES (new.episode_id, new.title, new.summary);
+END;
+
+CREATE TABLE IF NOT EXISTS notes (
+    key          TEXT PRIMARY KEY,
+    content      TEXT NOT NULL,
+    source_seqs  TEXT NOT NULL DEFAULT '[]',
+    pinned       INTEGER NOT NULL DEFAULT 0,
+    created_turn INTEGER NOT NULL,
+    updated_turn INTEGER NOT NULL,
+    updated_ts   REAL NOT NULL,
+    deleted_turn INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_notes_active_pinned ON notes(deleted_turn, pinned);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
+    key,
+    content,
+    content='notes',
+    content_rowid='rowid',
+    tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS notes_ai AFTER INSERT ON notes BEGIN
+    INSERT INTO notes_fts(rowid, key, content) VALUES (new.rowid, new.key, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS notes_ad AFTER DELETE ON notes BEGIN
+    INSERT INTO notes_fts(notes_fts, rowid, key, content) VALUES('delete', old.rowid, old.key, old.content);
+END;
+CREATE TRIGGER IF NOT EXISTS notes_au AFTER UPDATE ON notes BEGIN
+    INSERT INTO notes_fts(notes_fts, rowid, key, content) VALUES('delete', old.rowid, old.key, old.content);
+    INSERT INTO notes_fts(rowid, key, content) VALUES (new.rowid, new.key, new.content);
+END;
+"""
 
 
-class MemoryCommandError(Exception):
-    pass
+@dataclass(frozen=True)
+class AssetRecord:
+    asset_id: str
+    event_seq: int | None
+    turn: int
+    ts: float
+    mime_type: str
+    meta: dict[str, Any]
+    data: bytes
 
 
-def _find_all(text: str, needle: str):
-    start = text.find(needle)
-    while start != -1:
-        yield start
-        start = text.find(needle, start + 1)
+class MemoryStoreError(ValueError):
+    """Validation or query error returned cleanly to the caller/model."""
 
 
-def _clip(line: str, limit: int = 140) -> str:
-    return repr(line if len(line) <= limit else line[: limit - 1] + "…")
+def _readonly_authorizer(action: int, arg1: str | None, arg2: str | None, db_name: str | None, source: str | None):
+    if action in _ALLOWED_READONLY_ACTIONS:
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
 
 
-def _mismatch(text: str, old: str) -> str:
-    """Where an edit's old_str stops matching the file, so the model can fix it without guessing."""
-    file_lines, old_lines = text.splitlines(), old.splitlines()
-    if not any(line.strip() for line in old_lines):
-        return "old_str has no text, only spaces or line breaks; copy a line from the file to anchor the edit."
-    first = old_lines[0]
-    # old_str may start partway through a file line and end partway through another.
-    starts = [i for i, line in enumerate(file_lines) if first and line.endswith(first)] or [
-        i for i, line in enumerate(file_lines) if first.strip() and first.strip() in line
-    ]
-    if not starts:
-        found = next((j for j, line in enumerate(old_lines) if line.strip() and line.strip() in text), None)
-        if found is None:
-            return "None of old_str's lines appear in the file; view it and copy old_str from what it says now."
-        return (
-            f"Its first line isn't in the file, though its line {found + 1} is. View the file and copy old_str from "
-            "what it says now."
-        )
-    best_k, best_i = -1, starts[0]
-    for i in starts:
-        k = 0
-        while k < len(old_lines) and i + k < len(file_lines):
-            expected, actual = old_lines[k], file_lines[i + k]
-            if k == 0:
-                same = actual.endswith(expected)
-            elif k == len(old_lines) - 1:
-                same = actual.startswith(expected)
-            else:
-                same = actual == expected
-            if not same:
-                break
-            k += 1
-        if k > best_k:
-            best_k, best_i = k, i
-    k, i = best_k, best_i
-    if k == len(old_lines):
-        # Every line matched on its own, so the difference is where old_str starts or ends within a line.
-        ends = " It ends with a line break, but the file's line continues there." if old.endswith("\n") else ""
-        return (
-            f"old_str's lines each match lines {i + 1} through {i + k} of the file, but not as one exact piece: it "
-            f"starts or ends partway through a line differently from the file.{ends} Line {i + k} of the file is: "
-            f"{_clip(file_lines[i + k - 1])}"
-        )
-    if i + k >= len(file_lines):
-        return f"old_str matches from line {i + 1} to the end of the file, but continues past it."
-    actual, expected = file_lines[i + k], old_lines[k]
-    note = " (they differ only in spacing)" if actual.strip() == expected.strip() else ""
-    return (
-        f"old_str matches the file from line {i + 1} through line {i + k}, but its line {k + 1} differs from line "
-        f"{i + k + 1} of the file{note}:\n  file:    {_clip(actual)}\n  old_str: {_clip(expected)}"
-    )
+def _json_dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), default=str)
 
 
-@dataclass
-class MemoryImage:
-    """A screenshot read from memory: a caption for the model and the PNG bytes."""
-
-    caption: str
-    png: bytes
+def _one_line(text: str, limit: int = 120) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
-def _is_screenshot(path: Path) -> bool:
-    return path.suffix.lower() == ".png"
+def _fallback_fts_query(raw: str) -> str:
+    """Turn arbitrary user/model text into a safe FTS5 AND-query of quoted alphanumeric tokens."""
+    tokens = re.findall(r"[A-Za-z0-9_]+", raw)
+    return " ".join(f'"{tok}"' for tok in tokens)
+
+
+def _format_cell(value: Any, max_len: int = 400) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<blob {len(value)} bytes>"
+    text = str(value)
+    if len(text) > max_len:
+        return text[: max_len - 1] + "…"
+    return text
+
+
+def _discover_json_paths(payloads: list[str], max_depth: int = 2) -> list[tuple[str, str, str]]:
+    """Inspect a sample of JSON objects and return [(json_path, types, sample_value), ...]."""
+    seen: dict[str, tuple[set[str], str]] = {}
+
+    def walk(obj: Any, prefix: str, depth: int):
+        if isinstance(obj, dict) and depth <= max_depth:
+            for k, v in obj.items():
+                if not isinstance(k, str):
+                    continue
+                path = f"{prefix}.{k}" if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) else f'{prefix}."{k}"'
+                tname = type(v).__name__ if v is not None else "null"
+                if path not in seen:
+                    seen[path] = ({tname}, _one_line(_json_dumps(v), 60))
+                else:
+                    types, sample = seen[path]
+                    types.add(tname)
+                    if sample == "null" and v is not None:
+                        seen[path] = (types, _one_line(_json_dumps(v), 60))
+                if isinstance(v, dict) and depth < max_depth:
+                    walk(v, path, depth + 1)
+
+    for raw in payloads:
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            continue
+        if isinstance(parsed, dict):
+            walk(parsed, "$", 1)
+
+    return [(path, "/".join(sorted(types)), sample) for path, (types, sample) in sorted(seen.items())]
 
 
 class MemoryStore:
-    """Executes memory tool calls against a directory on disk."""
+    """SQLite-backed L0/L1/L2 memory store shared by agents, tools, and the observer."""
 
-    def __init__(self, root: str = MEMORY_DIR):
-        self.root = Path(root).resolve()
-        self.root.mkdir(parents=True, exist_ok=True)
-        # Set by the agent each turn: the turn (step) number, which writes record so `list` can say when each file was
-        # updated, and the turn's screenshot (PNG bytes, as the model saw it) and place, for save_screenshot.
-        self.turn: int | None = None
-        self.screenshot: bytes | None = None
-        self.place: str | None = None
+    def __init__(self, db_path: str | Path = ":memory:", l0_max_chars: int = L0_MAX_CHARS):
+        self.db_path = ":memory:" if str(db_path) == ":memory:" else str(Path(db_path).resolve())
+        self.l0_max_chars = l0_max_chars
+        self.turn: int = 0
+        self._lock = threading.RLock()
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=10.0)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            if self.db_path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode=WAL;")
+                self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.executescript(_SCHEMA_SQL)
+            self._conn.commit()
 
-    def execute(self, tool_name: str, tool_input: dict, **options) -> "str | MemoryImage":
-        """Run a memory tool. `options` are for the harness, not the model (view: full=True skips the size cap)."""
-        if tool_name not in MEMORY_TOOL_SPECS:
-            return ToolError(f"Error: unknown memory tool {tool_name!r}")
-        try:
-            return getattr(self, tool_name)(tool_input, **options)
-        except MemoryCommandError as e:
-            return ToolError(str(e))
-        except OSError as e:
-            # e.g. creating a file under a path that is itself a file
-            return ToolError(f"Error: {e.strerror or e}")
+    def close(self):
+        with self._lock:
+            self._conn.close()
 
-    def _resolve(self, path: str | None) -> Path:
-        if not path:
-            raise MemoryCommandError("Error: path is required")
-        if path != VIRTUAL_ROOT and not path.startswith(VIRTUAL_ROOT + "/"):
-            raise MemoryCommandError(f"Error: path must start with {VIRTUAL_ROOT}: {path}")
-        real = (self.root / path[len(VIRTUAL_ROOT) :].lstrip("/")).resolve()
-        if real != self.root and self.root not in real.parents:
-            raise MemoryCommandError(f"Error: path escapes {VIRTUAL_ROOT}: {path}")
-        if any(part.startswith(".") for part in real.relative_to(self.root).parts):
-            raise MemoryCommandError(f"Error: hidden paths are not allowed: {path}")
-        return real
+    # ----- checkpoints & durability -------------------------------------------------------------------------------
 
-    def _virtual(self, real: Path) -> str:
-        relative = real.relative_to(self.root).as_posix()
-        return VIRTUAL_ROOT if relative == "." else f"{VIRTUAL_ROOT}/{relative}"
-
-    def _make_parents(self, real: Path):
-        for parent in reversed(real.parents):
-            if (parent == self.root or self.root in parent.parents) and parent.is_file():
-                raise MemoryCommandError(f"Error: {self._virtual(parent)} is a file, not a directory")
-        real.parent.mkdir(parents=True, exist_ok=True)
-
-    def _check_size(self, text: str, real: Path):
-        size = len(text.encode())
-        if size > MAX_FILE_BYTES:
-            raise MemoryCommandError(
-                f"Error: {self._virtual(real)} would be {size:,} bytes; each file is limited to {MAX_FILE_BYTES:,} "
-                "bytes, so nothing was written. Make room first: delete or condense outdated sections with 'edit', "
-                "or move some notes into another file."
-            )
-
-    def listing(self, real: Path | None = None, depth: int = 2) -> str:
-        """Directory listing with sizes, skipping hidden files and symlinks."""
-        real = real or self.root
-        lines = []
-
-        def walk(directory: Path, level: int):
-            for child in sorted(directory.iterdir()):
-                if child.name.startswith(".") or child.is_symlink():
-                    continue
-                if child.is_file():
-                    files = [child]
-                else:
-                    files = [f for f in child.rglob("*") if f.is_file() and not f.is_symlink()]
-                size = sum(f.stat().st_size for f in files)
-                lines.append(f"{size:>7}\t{self._virtual(child)}{'/' if child.is_dir() else ''}")
-                if child.is_dir() and level < depth:
-                    walk(child, level + 1)
-
-        walk(real, 1)
-        return "\n".join(lines)
-
-    def file_times(self) -> dict[str, float]:
-        """Last-modified time (epoch seconds) of each memory file, by virtual path."""
-        return {
-            self._virtual(path): path.stat().st_mtime
-            for path in sorted(self.root.rglob("*"))
-            if path.is_file() and not path.is_symlink()
-            and not any(part.startswith(".") for part in path.relative_to(self.root).parts)
-        }
-
-    # ----- per-file metadata: last-updated turn, and where a screenshot was taken -----------------------------------
-
-    def _load_meta(self) -> dict[str, dict]:
-        try:
-            return json.loads((self.root / META_FILE).read_text())
-        except (OSError, ValueError):
-            return {}
-
-    def note_turns(self) -> dict[str, int]:
-        """The turn each text file (not screenshot) was last written, by path, for files that still exist."""
-        turns = {}
-        for path, entry in self._load_meta().items():
-            real = self.root / path.removeprefix(VIRTUAL_ROOT + "/")
-            if entry.get("turn") is not None and not _is_screenshot(real) and real.is_file():
-                turns[path] = entry["turn"]
-        return turns
-
-    def _save_meta(self, meta: dict[str, dict]):
-        (self.root / META_FILE).write_text(json.dumps(meta, indent=0, sort_keys=True))
-
-    def _record_write(self, real: Path, **extra):
-        meta = self._load_meta()
-        entry = {**extra}
-        if self.turn is not None:
-            entry["turn"] = self.turn
-        meta[self._virtual(real)] = entry
-        self._save_meta(meta)
-
-    def _move_meta(self, old: Path, new: Path | None):
-        """Carry (or, when new is None, drop) the metadata recorded for old and everything under it."""
-        prefix = self._virtual(old)
-        meta = self._load_meta()
-        moved = {}
-        for path in list(meta):
-            if path == prefix or path.startswith(prefix + "/"):
-                entry = meta.pop(path)
-                if new is not None:
-                    moved[self._virtual(new) + path[len(prefix) :]] = entry
-        meta.update(moved)
-        self._save_meta(meta)
-
-    def _ago(self, turn: int | None) -> str:
-        if turn is None:
-            return "unknown"
-        if self.turn is None:
-            return f"turn {turn}"
-        ago = self.turn - turn
-        if ago <= 0:
-            return f"turn {turn} (this turn)"
-        return f"turn {turn} ({ago} turn{'' if ago == 1 else 's'} ago)"
-
-    def list(self, tool_input: dict) -> str:
-        real = self._resolve(tool_input.get("path") or VIRTUAL_ROOT)
-        if not real.is_dir():
-            raise MemoryCommandError(f"Error: {tool_input.get('path')} is not an existing directory")
-        meta = self._load_meta()
-        lines = []
-        for child in sorted(real.rglob("*")):
-            relative = child.relative_to(self.root).parts
-            if child.is_symlink() or any(part.startswith(".") for part in relative):
-                continue
-            path = self._virtual(child)
-            entry = meta.get(path, {})
-            if child.is_dir():
-                lines.append(f"{path}/")
-            elif _is_screenshot(child):
-                place = f" at {entry['place']}" if entry.get("place") else ""
-                lines.append(f"{path}  screenshot  saved {self._ago(entry.get('turn'))}{place}")
-            else:
-                chars = len(child.read_text(errors="replace"))
-                lines.append(f"{path}  {chars} chars  updated {self._ago(entry.get('turn'))}")
-        current = f"Current turn: {self.turn}\n" if self.turn is not None else ""
-        return current + ("\n".join(lines) or f"(empty directory: {self._virtual(real)})")
-
-    def view(self, tool_input: dict, full: bool = False) -> "str | MemoryImage":
-        real = self._resolve(tool_input.get("path"))
-        if real.is_dir():
-            raise MemoryCommandError(f"Error: {self._virtual(real)} is a directory; use list to see its contents")
-        if not real.is_file():
-            raise MemoryCommandError(f"Error: {tool_input.get('path')} does not exist")
-        if _is_screenshot(real):
-            entry = self._load_meta().get(self._virtual(real), {})
-            place = f" at {entry['place']}" if entry.get("place") else ""
-            caption = f"Screenshot {self._virtual(real)}, saved {self._ago(entry.get('turn'))}{place}."
-            return MemoryImage(caption=caption, png=real.read_bytes())
-        text = real.read_text()
-        view_range = tool_input.get("view_range")
-        content = self._slice_lines(text, view_range) if view_range else text
-        if len(content) <= MAX_VIEW_CHARS or full:
-            return content
-        return self._cut(content, first_line=view_range[0] if view_range else 1, file_text=text)
+    def snapshot_to(self, destination: str | Path):
+        """Write an atomic, consistent snapshot of the SQLite database using the online backup API."""
+        dest = Path(destination).resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".tmp")
+        if tmp.exists():
+            tmp.unlink()
+        with self._lock:
+            backup_conn = sqlite3.connect(str(tmp))
+            try:
+                self._conn.backup(backup_conn)
+            finally:
+                backup_conn.close()
+        os.replace(tmp, dest)
 
     @staticmethod
-    def _cut(content: str, first_line: int, file_text: str) -> str:
-        """The first MAX_VIEW_CHARS of `content`, cut at a line break, saying which lines it shows and where to go on."""
-        shown, size = [], 0
-        for line in content.splitlines(keepends=True):
-            if size + len(line) > MAX_VIEW_CHARS:
-                break
-            shown.append(line)
-            size += len(line)
-        total_lines = len(file_text.splitlines())
-        if not shown:  # one line longer than the cap
-            return (
-                content[:MAX_VIEW_CHARS]
-                + f"\n... (cut off: line {first_line} alone is longer than {MAX_VIEW_CHARS:,} characters, so only its "
-                f"start is shown. The file has {total_lines} line{'s' if total_lines != 1 else ''} and "
-                f"{len(file_text):,} characters.)"
+    def restore_from(source: str | Path, destination: str | Path):
+        """Replace `destination` with a copy of `source`, clearing any stale WAL/SHM sidecars."""
+        src = Path(source).resolve()
+        dest = Path(destination).resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        for sidecar in (Path(f"{dest}-wal"), Path(f"{dest}-shm")):
+            if sidecar.exists():
+                sidecar.unlink()
+        shutil.copy2(src, dest)
+
+    # ----- L2 writes (immutable event log & assets) ---------------------------------------------------------------
+
+    def append_event(
+        self,
+        kind: str,
+        *,
+        name: str | None = None,
+        text: str = "",
+        payload: Any = None,
+        ok: bool | None = None,
+        turn: int | None = None,
+        ts: float | None = None,
+    ) -> int:
+        """Append one immutable event to L2 and return its `seq`."""
+        event_turn = self.turn if turn is None else int(turn)
+        event_ts = time.time() if ts is None else float(ts)
+        payload_json = None if payload is None else (_json_dumps(payload) if not isinstance(payload, str) else payload)
+        ok_int = None if ok is None else (1 if ok else 0)
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO events(turn, ts, kind, name, text, payload_json, ok) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (event_turn, event_ts, kind, name, text or "", payload_json, ok_int),
             )
-        last_line = first_line + len(shown) - 1
-        return (
-            "".join(shown).removesuffix("\n")
-            + f"\n... (cut off here: this shows lines {first_line}-{last_line} of {total_lines}, {size:,} of the "
-            f"file's {len(file_text):,} characters. To keep reading, use view_range starting at line "
-            f"{last_line + 1}.)"
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def add_asset(
+        self,
+        data: bytes,
+        *,
+        mime_type: str = "image/png",
+        event_seq: int | None = None,
+        meta: dict[str, Any] | None = None,
+        turn: int | None = None,
+        ts: float | None = None,
+    ) -> str:
+        """Store a binary asset linked to an L2 event and return its short `asset_id`."""
+        asset_id = uuid.uuid4().hex[:10]
+        asset_turn = self.turn if turn is None else int(turn)
+        asset_ts = time.time() if ts is None else float(ts)
+        meta_json = _json_dumps(meta) if meta is not None else None
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO assets(asset_id, event_seq, turn, ts, mime_type, meta_json, data) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (asset_id, event_seq, asset_turn, asset_ts, mime_type, meta_json, sqlite3.Binary(data)),
+            )
+            self._conn.commit()
+        return asset_id
+
+    def get_asset(self, asset_id: str | None = None, *, event_seq: int | None = None) -> AssetRecord | None:
+        """Fetch an asset by `asset_id` or the first asset linked to `event_seq`."""
+        with self._lock:
+            if asset_id:
+                row = self._conn.execute(
+                    "SELECT asset_id, event_seq, turn, ts, mime_type, meta_json, data "
+                    "FROM assets WHERE asset_id = ?",
+                    (asset_id,),
+                ).fetchone()
+            elif event_seq is not None:
+                row = self._conn.execute(
+                    "SELECT asset_id, event_seq, turn, ts, mime_type, meta_json, data "
+                    "FROM assets WHERE event_seq = ? ORDER BY rowid ASC LIMIT 1",
+                    (int(event_seq),),
+                ).fetchone()
+            else:
+                return None
+        if row is None:
+            return None
+        meta = json.loads(row["meta_json"]) if row["meta_json"] else {}
+        return AssetRecord(
+            asset_id=row["asset_id"],
+            event_seq=row["event_seq"],
+            turn=row["turn"],
+            ts=row["ts"],
+            mime_type=row["mime_type"],
+            meta=meta,
+            data=bytes(row["data"]),
         )
 
-    @staticmethod
-    def _slice_lines(text: str, view_range: list) -> str:
-        """Apply a 1-based inclusive line range the way Copilot's built-in `view` does."""
-        lines = text.splitlines(keepends=True)
-        if len(view_range) < 2 or not all(isinstance(n, int) for n in view_range[:2]):
-            raise MemoryCommandError("Invalid view_range")
-        start, end = view_range[0], view_range[1]
-        if start < 1 or end == 0 or end < -1 or (end != -1 and end < start):
-            raise MemoryCommandError("Invalid view_range")
-        if start > len(lines):
-            raise MemoryCommandError("view_range out of bounds")
-        if end == -1 or end > len(lines):
-            return "".join(lines[start - 1 :])
-        return "".join(lines[start - 1 : end]).removesuffix("\n")
+    # ----- L1 automatic episode index (populated on compaction) ---------------------------------------------------
 
-    def create(self, tool_input: dict) -> str:
-        real = self._resolve(tool_input.get("path"))
-        if _is_screenshot(real):
-            raise MemoryCommandError("Error: .png files are screenshots; use save_screenshot to save one")
-        if real.exists():
-            raise MemoryCommandError(f"Path already exists: {tool_input.get('path')}; use edit to change it")
-        text = tool_input.get("file_text", "")
-        self._check_size(text, real)
-        self._make_parents(real)
-        real.write_text(text)
-        self._record_write(real)
-        return f"Created file {self._virtual(real)} with {len(text)} characters"
+    def record_episode(
+        self,
+        summary: str,
+        *,
+        title: str = "",
+        end_turn: int | None = None,
+        ts: float | None = None,
+    ) -> int:
+        """Record an L1 episode spanning from the previous episode's end up to the latest L2 event."""
+        ep_ts = time.time() if ts is None else float(ts)
+        summary_text = (summary or "").strip()
+        with self._lock:
+            prev = self._conn.execute(
+                "SELECT end_turn, end_seq FROM episodes ORDER BY episode_id DESC LIMIT 1"
+            ).fetchone()
+            bounds = self._conn.execute("SELECT MIN(seq), MAX(seq), MIN(turn), MAX(turn) FROM events").fetchone()
+            min_seq, max_seq, min_turn, max_turn = bounds
+            start_seq = (prev["end_seq"] + 1) if prev else (min_seq or 0)
+            end_seq = max_seq or start_seq
+            start_turn = (prev["end_turn"] + 1) if prev else (min_turn or 1)
+            ep_end_turn = end_turn if end_turn is not None else (max_turn if max_turn is not None else self.turn)
+            if start_turn > ep_end_turn:
+                start_turn = ep_end_turn
+            if not title:
+                first_line = next((ln.strip().lstrip("# ").strip() for ln in summary_text.splitlines() if ln.strip()), "")
+                title = _one_line(first_line, 80) or f"Turns {start_turn}-{ep_end_turn}"
+            cur = self._conn.execute(
+                "INSERT INTO episodes(start_turn, end_turn, start_seq, end_seq, ts, title, summary) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (start_turn, ep_end_turn, start_seq, end_seq, ep_ts, title, summary_text),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
 
-    def edit(self, tool_input: dict) -> str:
-        real = self._resolve(tool_input.get("path"))
-        if _is_screenshot(real):
-            raise MemoryCommandError("Error: screenshots can't be edited; delete it and save a new one instead")
-        if not real.is_file():
-            raise MemoryCommandError(f"Error: {tool_input.get('path')} is not an existing file")
-        if "new_str" not in tool_input:
-            raise MemoryCommandError(
-                "Error: edit needs new_str (use an empty string to delete old_str); no changes made"
-            )
-        text = real.read_text()
-        old = tool_input.get("old_str") or ""
-        if not old:
-            raise MemoryCommandError("Error: old_str is empty; to add text without replacing any, use insert")
-        count = text.count(old)
-        if count > 1:
-            starts = [text.count("\n", 0, i) + 1 for i in _find_all(text, old)]
-            raise MemoryCommandError(
-                f"Multiple matches found for old_str in {self._virtual(real)} (starting on lines "
-                f"{', '.join(map(str, starts[:10]))}); no changes made. Include more surrounding text to make it "
-                "unique."
-            )
-        if count == 0:
-            raise MemoryCommandError(
-                f"No match found for old_str in {self._virtual(real)}; no changes made. {_mismatch(text, old)}"
-                f"{self._changed_this_turn(real)}"
-            )
-        updated = text.replace(old, tool_input["new_str"], 1)
-        self._check_size(updated, real)
-        real.write_text(updated)
-        self._record_write(real)
-        return f"File {self._virtual(real)} updated with changes."
+    # ----- L0 / L1 notes (unified table with `pinned` flag) -------------------------------------------------------
 
-    def insert(self, tool_input: dict) -> str:
-        real = self._resolve(tool_input.get("path"))
-        if _is_screenshot(real):
-            raise MemoryCommandError("Error: screenshots can't be edited; delete it and save a new one instead")
-        if not real.is_file():
-            raise MemoryCommandError(f"Error: {tool_input.get('path')} is not an existing file; use create to make it")
-        new = tool_input.get("new_str")
-        if not isinstance(new, str) or not new.strip():
-            raise MemoryCommandError("Error: insert needs new_str, the text to insert; no changes made")
-        lines = real.read_text().splitlines(keepends=True)
-        try:
-            at = int(tool_input.get("insert_line", -1))
-        except (TypeError, ValueError):
-            at = None
-        if at == -1:
-            at = len(lines)
-        if at is None or not 0 <= at <= len(lines):
-            raise MemoryCommandError(
-                f"Error: insert_line must be from 0 to {len(lines)} ({self._virtual(real)} has {len(lines)} lines), "
-                "or -1 for the end; no changes made"
+    def note_set(
+        self,
+        key: str,
+        content: str,
+        *,
+        pinned: bool | None = None,
+        source_seqs: list[int] | None = None,
+    ) -> str:
+        """Create or update a note. `pinned=True` places it in L0 (hot cache); `pinned=False` keeps it in L1."""
+        key = (key or "").strip()
+        if not key:
+            raise MemoryStoreError("Error: note 'key' must be a non-empty string.")
+        if len(key) > 120:
+            raise MemoryStoreError("Error: note 'key' must be at most 120 characters.")
+        if not isinstance(content, str) or not content.strip():
+            raise MemoryStoreError("Error: note 'content' must be a non-empty string.")
+        if len(content) > NOTE_MAX_CHARS:
+            raise MemoryStoreError(
+                f"Error: note content is {len(content):,} chars, exceeding the {NOTE_MAX_CHARS:,}-char limit."
             )
-        if lines and not lines[-1].endswith("\n"):
-            lines[-1] += "\n"
-        lines.insert(at, new if new.endswith("\n") else new + "\n")
-        updated = "".join(lines)
-        self._check_size(updated, real)
-        real.write_text(updated)
-        self._record_write(real)
-        if at == 0:
-            where = "at the top"
-        elif at == len(lines) - 1:
-            where = "at the end"
+        seqs_json: str | None = None
+        if source_seqs is not None:
+            if not isinstance(source_seqs, list) or not all(
+                isinstance(s, int) and not isinstance(s, bool) and s > 0 for s in source_seqs
+            ):
+                raise MemoryStoreError("Error: 'source_seqs' must be a list of positive integer event seq IDs.")
+            seqs_json = _json_dumps(sorted(set(source_seqs)))
+
+        now = time.time()
+        turn = self.turn
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT key, content, source_seqs, pinned, created_turn, deleted_turn FROM notes WHERE key = ?",
+                (key,),
+            ).fetchone()
+            is_active = existing is not None and existing["deleted_turn"] is None
+            target_pinned = (
+                bool(pinned) if pinned is not None else (bool(existing["pinned"]) if is_active else False)
+            )
+            target_seqs = seqs_json if seqs_json is not None else (existing["source_seqs"] if is_active else "[]")
+
+            if target_pinned:
+                others = self._conn.execute(
+                    "SELECT key, length(content) AS sz FROM notes "
+                    "WHERE pinned = 1 AND deleted_turn IS NULL AND key != ? ORDER BY key",
+                    (key,),
+                ).fetchall()
+                used_other = sum(r["sz"] for r in others)
+                if used_other + len(content) > self.l0_max_chars:
+                    breakdown = ", ".join(f"{r['key']} ({r['sz']} chars)" for r in others) or "none"
+                    raise MemoryStoreError(
+                        f"Error: pinning '{key}' ({len(content)} chars) would use "
+                        f"{used_other + len(content):,}/{self.l0_max_chars:,} chars of the L0 pinned budget. "
+                        f"Currently pinned: {breakdown}. Unpin or shorten a pinned note first, or save with "
+                        "pinned=false to store it in L1."
+                    )
+
+            if existing is None:
+                self._conn.execute(
+                    "INSERT INTO notes(key, content, source_seqs, pinned, created_turn, updated_turn, updated_ts, "
+                    "deleted_turn) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                    (key, content, target_seqs, int(target_pinned), turn, turn, now),
+                )
+                verb = "Created"
+            else:
+                created_turn = existing["created_turn"] if is_active else turn
+                self._conn.execute(
+                    "UPDATE notes SET content = ?, source_seqs = ?, pinned = ?, created_turn = ?, "
+                    "updated_turn = ?, updated_ts = ?, deleted_turn = NULL WHERE key = ?",
+                    (content, target_seqs, int(target_pinned), created_turn, turn, now, key),
+                )
+                verb = "Updated" if is_active else "Restored"
+            self._conn.commit()
+            l0_used = self._l0_used_chars()
+
+        tier = f"L0 pinned ({l0_used:,}/{self.l0_max_chars:,} chars)" if target_pinned else "L1 indexed"
+        return f"{verb} note '{key}' [{tier}] at turn {turn} ({len(content):,} chars)."
+
+    def note_remove(self, key: str) -> str:
+        """Soft-delete an active note (unpins it and sets `deleted_turn`, preserving audit history in SQLite)."""
+        key = (key or "").strip()
+        if not key:
+            raise MemoryStoreError("Error: note 'key' is required.")
+        now = time.time()
+        turn = self.turn
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT deleted_turn FROM notes WHERE key = ?", (key,)
+            ).fetchone()
+            if row is None or row["deleted_turn"] is not None:
+                raise MemoryStoreError(f"Error: no active note named '{key}'.")
+            self._conn.execute(
+                "UPDATE notes SET pinned = 0, deleted_turn = ?, updated_turn = ?, updated_ts = ? WHERE key = ?",
+                (turn, turn, now, key),
+            )
+            self._conn.commit()
+        return f"Removed note '{key}' at turn {turn} (soft-deleted; still queryable in `notes` where deleted_turn IS NOT NULL)."
+
+    def _l0_used_chars(self) -> int:
+        row = self._conn.execute(
+            "SELECT COALESCE(SUM(length(content)), 0) FROM notes WHERE pinned = 1 AND deleted_turn IS NULL"
+        ).fetchone()
+        return int(row[0])
+
+    # ----- L0 prompt rendering & observer views -------------------------------------------------------------------
+
+    def render_l0(self) -> str:
+        """Render L0 pinned notes + a one-line L1/L2 epistemic scent summary for injection into each turn."""
+        with self._lock:
+            pinned = self._conn.execute(
+                "SELECT key, content, source_seqs, updated_turn FROM notes "
+                "WHERE pinned = 1 AND deleted_turn IS NULL ORDER BY key"
+            ).fetchall()
+            event_stats = self._conn.execute(
+                "SELECT COUNT(*), MIN(turn), MAX(turn) FROM events"
+            ).fetchone()
+            l1_notes = self._conn.execute(
+                "SELECT COUNT(*) FROM notes WHERE pinned = 0 AND deleted_turn IS NULL"
+            ).fetchone()[0]
+            episodes = self._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
+
+        used = sum(len(r["content"]) for r in pinned)
+        lines = [f"Pinned working memory (L0 — {used:,}/{self.l0_max_chars:,} chars):"]
+        if not pinned:
+            lines.append("(empty — use note_set with pinned=true for active working context that survives compaction)")
         else:
-            where = f"after line {at}"
-        return f"Inserted {len(new.splitlines())} line(s) into {self._virtual(real)} {where}."
+            for row in pinned:
+                seqs = json.loads(row["source_seqs"] or "[]")
+                refs = f", refs: {','.join(map(str, seqs))}" if seqs else ""
+                lines.append(f"[{row['key']}] (turn {row['updated_turn']}{refs})")
+                lines.append(row["content"])
 
-    def _changed_this_turn(self, real: Path) -> str:
-        entry = self._load_meta().get(self._virtual(real), {})
-        if self.turn is not None and entry.get("turn") == self.turn:
-            return (
-                " This file was already changed this turn (by another edit or insert, perhaps in the same response), "
-                "so it may no longer read the way you last saw it; view it again before retrying."
+        ev_count, min_t, max_t = event_stats
+        span = f"turns {min_t}-{max_t}" if ev_count else "empty"
+        lines.append(
+            f"Memory store index: {ev_count:,} events ({span}), {l1_notes} unpinned notes, {episodes} episodes. "
+            "Query with memory_describe / memory_search / memory_query."
+        )
+        return "\n".join(lines)
+
+    def observer_snapshot(self) -> dict[str, Any]:
+        """Structured snapshot of active notes and store counts for the observer UI."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT key, content, source_seqs, pinned, created_turn, updated_turn, updated_ts "
+                "FROM notes WHERE deleted_turn IS NULL ORDER BY pinned DESC, key ASC"
+            ).fetchall()
+            ev_count = self._conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            ep_count = self._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
+            as_count = self._conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0]
+        notes = []
+        l0_chars = 0
+        for r in rows:
+            size = len(r["content"])
+            if r["pinned"]:
+                l0_chars += size
+            notes.append(
+                {
+                    "key": r["key"],
+                    "pinned": bool(r["pinned"]),
+                    "source_seqs": json.loads(r["source_seqs"] or "[]"),
+                    "created_turn": r["created_turn"],
+                    "updated_turn": r["updated_turn"],
+                    "updated_ts": r["updated_ts"],
+                    "size": size,
+                }
             )
-        return ""
+        return {
+            "notes": notes,
+            "stats": {
+                "events": ev_count,
+                "episodes": ep_count,
+                "assets": as_count,
+                "l0_chars": l0_chars,
+                "l0_max_chars": self.l0_max_chars,
+            },
+        }
 
-    def save_screenshot(self, tool_input: dict) -> str:
-        real = self._resolve(tool_input.get("path"))
-        if not _is_screenshot(real):
-            raise MemoryCommandError("Error: screenshot paths must end in .png")
-        if real.exists():
-            raise MemoryCommandError(f"Path already exists: {tool_input.get('path')}; delete or rename it first")
-        if self.screenshot is None:
-            raise MemoryCommandError("Error: there is no screenshot to save yet")
-        count = sum(1 for path in self.root.rglob("*.png") if not path.is_symlink())
-        if count >= MAX_SCREENSHOTS:
-            raise MemoryCommandError(
-                f"Error: memory already holds {count} screenshots (the limit is {MAX_SCREENSHOTS}); delete some first"
-            )
-        self._make_parents(real)
-        real.write_bytes(self.screenshot)
-        self._record_write(real, place=self.place)
-        place = f" at {self.place}" if self.place else ""
-        return f"Saved this turn's screenshot{place} to {self._virtual(real)}"
+    def render_note_for_observer(self, key: str) -> str:
+        """Human-readable representation of one note (with provenance metadata) for the observer HTTP endpoint."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT key, content, source_seqs, pinned, created_turn, updated_turn, deleted_turn "
+                "FROM notes WHERE key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return f"Note '{key}' not found."
+        seqs = json.loads(row["source_seqs"] or "[]")
+        status = "REMOVED" if row["deleted_turn"] is not None else ("L0 PINNED" if row["pinned"] else "L1 INDEXED")
+        header = [
+            f"# {row['key']}  [{status}]",
+            f"created: turn {row['created_turn']} · updated: turn {row['updated_turn']}"
+            + (f" · refs: {seqs}" if seqs else ""),
+            "",
+        ]
+        return "\n".join(header) + row["content"]
 
-    def delete(self, tool_input: dict) -> str:
-        real = self._resolve(tool_input.get("path"))
-        if real == self.root:
-            raise MemoryCommandError(f"Error: cannot delete {VIRTUAL_ROOT} itself")
-        if not real.exists():
-            raise MemoryCommandError(f"Error: {tool_input.get('path')} does not exist")
-        shutil.rmtree(real) if real.is_dir() else real.unlink()
-        self._move_meta(real, None)
-        return f"Deleted {self._virtual(real)}"
+    # ----- L1 / L2 read tools (describe, search, query) -----------------------------------------------------------
 
-    def rename(self, tool_input: dict) -> str:
-        old, new = self._resolve(tool_input.get("old_path")), self._resolve(tool_input.get("new_path"))
-        if old == self.root or not old.exists():
-            raise MemoryCommandError(f"Error: {tool_input.get('old_path')} does not exist")
-        if new.exists():
-            raise MemoryCommandError(f"Error: {tool_input.get('new_path')} already exists")
-        if new == old or old in new.parents:
-            raise MemoryCommandError("Error: cannot move a directory into itself")
-        self._make_parents(new)
-        old.rename(new)
-        self._move_meta(old, new)
-        return f"Renamed {self._virtual(old)} to {self._virtual(new)}"
+    def describe(self) -> str:
+        """Inspect schemas, event counts, and auto-discovered `payload_json` paths across the store."""
+        with self._lock:
+            ev_count, min_t, max_t, min_seq, max_seq = self._conn.execute(
+                "SELECT COUNT(*), MIN(turn), MAX(turn), MIN(seq), MAX(seq) FROM events"
+            ).fetchone()
+            kind_rows = self._conn.execute(
+                "SELECT kind, COALESCE(name, '') AS name, COUNT(*) AS n, "
+                "SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END) AS failed "
+                "FROM events GROUP BY kind, name ORDER BY kind, n DESC"
+            ).fetchall()
+            kinds = [r[0] for r in self._conn.execute("SELECT DISTINCT kind FROM events ORDER BY kind").fetchall()]
+            payload_samples: dict[str, list[str]] = {}
+            for k in kinds:
+                rows = self._conn.execute(
+                    "SELECT payload_json FROM events WHERE kind = ? AND payload_json IS NOT NULL "
+                    "ORDER BY seq DESC LIMIT 25",
+                    (k,),
+                ).fetchall()
+                if rows:
+                    payload_samples[k] = [r[0] for r in rows]
+            asset_count = self._conn.execute("SELECT COUNT(*) FROM assets").fetchone()[0]
+            ep_count = self._conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0]
+            notes_active = self._conn.execute(
+                "SELECT key, pinned, updated_turn, length(content) AS sz "
+                "FROM notes WHERE deleted_turn IS NULL ORDER BY pinned DESC, updated_turn DESC LIMIT 30"
+            ).fetchall()
+            notes_deleted = self._conn.execute(
+                "SELECT COUNT(*) FROM notes WHERE deleted_turn IS NOT NULL"
+            ).fetchone()[0]
+            l0_used = self._l0_used_chars()
 
+        lines = [
+            "=== Memory Store Schema ===",
+            f"events:   {ev_count:,} rows"
+            + (f" (seq {min_seq}..{max_seq}, turns {min_t}..{max_t})" if ev_count else " (empty)")
+            + "\n  columns: seq, turn, ts, kind, name, text, payload_json, ok  |  FTS5: events_fts(kind, name, text, payload_json)",
+            f"assets:   {asset_count:,} rows"
+            + "\n  columns: asset_id, event_seq, turn, ts, mime_type, meta_json, data (binary; use memory_view_asset)",
+            f"episodes: {ep_count:,} rows"
+            + "\n  columns: episode_id, start_turn, end_turn, start_seq, end_seq, ts, title, summary  |  FTS5: episodes_fts",
+            f"notes:    {len(notes_active)} active ({l0_used:,}/{self.l0_max_chars:,} L0 pinned chars), {notes_deleted} soft-deleted"
+            + "\n  columns: key, content, source_seqs, pinned, created_turn, updated_turn, updated_ts, deleted_turn  |  FTS5: notes_fts",
+        ]
 
-def _skip_symlinks(directory: str, names: list[str]) -> list[str]:
-    return [name for name in names if os.path.islink(os.path.join(directory, name))]
+        if kind_rows:
+            lines.append("\n=== Event Breakdown (kind / name) ===")
+            for r in kind_rows:
+                label = f"{r['kind']}/{r['name']}" if r["name"] else r["kind"]
+                fail = f" ({r['failed']} failed)" if r["failed"] else ""
+                lines.append(f"  {label}: {r['n']:,}{fail}")
 
+        if payload_samples:
+            lines.append("\n=== Observed payload_json Paths (query with json_extract(payload_json, '$.path')) ===")
+            for k, samples in payload_samples.items():
+                paths = _discover_json_paths(samples)
+                if not paths:
+                    continue
+                lines.append(f"  [{k}]")
+                for path, types, sample in paths[:30]:
+                    lines.append(f"    {path} ({types}): e.g. {sample}")
+                if len(paths) > 30:
+                    lines.append(f"    ... ({len(paths) - 30} more keys)")
 
-def snapshot_memory(destination: str, root: str = MEMORY_DIR):
-    """Copy the memory directory to destination, replacing it. Symlinks are skipped, never followed."""
-    if os.path.exists(destination):
-        shutil.rmtree(destination)
-    shutil.copytree(root, destination, ignore=_skip_symlinks)
+        if notes_active:
+            lines.append("\n=== Active Notes ===")
+            for n in notes_active:
+                tag = "L0-PIN" if n["pinned"] else "L1"
+                lines.append(f"  [{tag}] {n['key']} (turn {n['updated_turn']}, {n['sz']:,} chars)")
 
+        return "\n".join(lines)
 
-def reset_memory(restore_from: str | None = None, root: str = MEMORY_DIR):
-    """Start a run's memory: restore a snapshot if given, otherwise begin empty (keeping the previous run's as .old).
+    def search(
+        self,
+        query: str,
+        *,
+        scope: str = "all",
+        kind: str | None = None,
+        from_turn: int | None = None,
+        to_turn: int | None = None,
+        limit: int = DEFAULT_SEARCH_LIMIT,
+    ) -> str:
+        """Run SQLite FTS5 BM25 search across events, notes, and/or episodes."""
+        raw_query = (query or "").strip()
+        if not raw_query:
+            raise MemoryStoreError("Error: 'query' must be non-empty.")
+        if scope not in ("all", "events", "notes", "episodes"):
+            raise MemoryStoreError("Error: 'scope' must be one of 'all', 'events', 'notes', 'episodes'.")
+        limit = max(1, min(int(limit or DEFAULT_SEARCH_LIMIT), MAX_SEARCH_LIMIT))
 
-    A snapshot is copied to a staging directory first, so a failed copy leaves the current memory untouched.
-    """
-    staging = f"{root}.restoring"
-    if os.path.exists(staging):
-        shutil.rmtree(staging)
-    if restore_from:
-        shutil.copytree(restore_from, staging, ignore=_skip_symlinks)
-    else:
-        os.makedirs(staging)
-    old = f"{root}.old"
-    if os.path.exists(root):
-        if os.path.exists(old):
-            shutil.rmtree(old)
-        os.rename(root, old)
-    os.rename(staging, root)
+        def run_with_query(fts_expr: str) -> list[str]:
+            sections: list[str] = []
+            if scope in ("all", "notes"):
+                rows = self._conn.execute(
+                    "SELECT n.key, n.pinned, n.updated_turn, n.deleted_turn, n.source_seqs, "
+                    "snippet(notes_fts, 1, '«', '»', '…', 20) AS snip, bm25(notes_fts) AS rank "
+                    "FROM notes_fts JOIN notes n ON n.rowid = notes_fts.rowid "
+                    "WHERE notes_fts MATCH ? "
+                    "ORDER BY (n.deleted_turn IS NOT NULL) ASC, rank ASC LIMIT ?",
+                    (fts_expr, limit),
+                ).fetchall()
+                if rows:
+                    block = [f"--- Notes ({len(rows)}) ---"]
+                    for r in rows:
+                        tag = "REMOVED" if r["deleted_turn"] is not None else ("L0-PIN" if r["pinned"] else "L1")
+                        seqs = json.loads(r["source_seqs"] or "[]")
+                        ref_s = f" refs={seqs}" if seqs else ""
+                        block.append(
+                            f"[{tag}] {r['key']} (turn {r['updated_turn']}{ref_s}): {_one_line(r['snip'], 180)}"
+                        )
+                    sections.append("\n".join(block))
+
+            if scope in ("all", "episodes"):
+                ep_where = ["episodes_fts MATCH ?"]
+                ep_params: list[Any] = [fts_expr]
+                if from_turn is not None:
+                    ep_where.append("ep.end_turn >= ?")
+                    ep_params.append(int(from_turn))
+                if to_turn is not None:
+                    ep_where.append("ep.start_turn <= ?")
+                    ep_params.append(int(to_turn))
+                ep_params.append(limit)
+                rows = self._conn.execute(
+                    "SELECT ep.episode_id, ep.start_turn, ep.end_turn, ep.start_seq, ep.end_seq, ep.title, "
+                    "snippet(episodes_fts, 1, '«', '»', '…', 24) AS snip, bm25(episodes_fts) AS rank "
+                    "FROM episodes_fts JOIN episodes ep ON ep.episode_id = episodes_fts.rowid "
+                    f"WHERE {' AND '.join(ep_where)} ORDER BY rank ASC LIMIT ?",
+                    ep_params,
+                ).fetchall()
+                if rows:
+                    block = [f"--- Episodes ({len(rows)}) ---"]
+                    for r in rows:
+                        block.append(
+                            f"episode #{r['episode_id']} (turns {r['start_turn']}-{r['end_turn']}, "
+                            f"seqs {r['start_seq']}-{r['end_seq']}) {r['title']}: {_one_line(r['snip'], 180)}"
+                        )
+                    sections.append("\n".join(block))
+
+            if scope in ("all", "events"):
+                ev_where = ["events_fts MATCH ?"]
+                ev_params: list[Any] = [fts_expr]
+                if kind:
+                    ev_where.append("e.kind = ?")
+                    ev_params.append(kind)
+                if from_turn is not None:
+                    ev_where.append("e.turn >= ?")
+                    ev_params.append(int(from_turn))
+                if to_turn is not None:
+                    ev_where.append("e.turn <= ?")
+                    ev_params.append(int(to_turn))
+                ev_params.append(limit)
+                rows = self._conn.execute(
+                    "SELECT e.seq, e.turn, e.kind, e.name, e.ok, "
+                    "COALESCE(NULLIF(snippet(events_fts, 2, '«', '»', '…', 20), ''), "
+                    "snippet(events_fts, 3, '«', '»', '…', 20)) AS snip, "
+                    "bm25(events_fts) AS rank "
+                    "FROM events_fts JOIN events e ON e.seq = events_fts.rowid "
+                    f"WHERE {' AND '.join(ev_where)} ORDER BY rank ASC LIMIT ?",
+                    ev_params,
+                ).fetchall()
+                if rows:
+                    block = [f"--- Events ({len(rows)}) ---"]
+                    for r in rows:
+                        label = f"{r['kind']}/{r['name']}" if r["name"] else r["kind"]
+                        status = "" if r["ok"] is None else (" ✓" if r["ok"] else " ✗")
+                        block.append(f"seq={r['seq']} turn={r['turn']} [{label}{status}]: {_one_line(r['snip'], 180)}")
+                    sections.append("\n".join(block))
+            return sections
+
+        used_fallback = False
+        with self._lock:
+            try:
+                sections = run_with_query(raw_query)
+            except sqlite3.OperationalError:
+                safe = _fallback_fts_query(raw_query)
+                if not safe:
+                    raise MemoryStoreError(f"Error: invalid search query {raw_query!r}.") from None
+                used_fallback = True
+                try:
+                    sections = run_with_query(safe)
+                except sqlite3.OperationalError as e:
+                    raise MemoryStoreError(f"Error: search failed ({e}).") from None
+
+        if not sections:
+            note = " (parsed as literal tokens)" if used_fallback else ""
+            return f"No matches for {raw_query!r}{note}."
+        prefix = "(Query contained FTS5 syntax chars; matched as literal tokens.)\n" if used_fallback else ""
+        result = prefix + "\n\n".join(sections)
+        if len(result) > MAX_RESULT_CHARS:
+            result = result[:MAX_RESULT_CHARS] + "\n… (truncated; narrow with kind/from_turn/to_turn/limit)"
+        return result
+
+    def query(self, sql: str, *, limit: int = DEFAULT_QUERY_LIMIT) -> str:
+        """Execute a read-only SQL query against the memory store with authorizer, timeout, and output caps."""
+        stmt = (sql or "").strip()
+        if not stmt:
+            raise MemoryStoreError("Error: 'sql' must be non-empty.")
+        limit = max(1, min(int(limit or DEFAULT_QUERY_LIMIT), MAX_QUERY_LIMIT))
+        deadline = time.monotonic() + QUERY_TIMEOUT_SECONDS
+
+        def check_timeout() -> int:
+            return 1 if time.monotonic() > deadline else 0
+
+        if self.db_path == ":memory:":
+            return self._query_in_memory(stmt, limit, check_timeout)
+
+        uri = f"file:{quote(self.db_path, safe='/')}?mode=ro"
+        ro_conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        try:
+            ro_conn.execute("PRAGMA query_only = ON;")
+            ro_conn.set_authorizer(_readonly_authorizer)
+            ro_conn.set_progress_handler(check_timeout, 10_000)
+            return self._execute_readonly(ro_conn, stmt, limit)
+        finally:
+            ro_conn.close()
+
+    def _query_in_memory(self, stmt: str, limit: int, check_timeout) -> str:
+        with self._lock:
+            self._conn.execute("PRAGMA query_only = ON;")
+            self._conn.set_authorizer(_readonly_authorizer)
+            self._conn.set_progress_handler(check_timeout, 10_000)
+            try:
+                return self._execute_readonly(self._conn, stmt, limit)
+            finally:
+                self._conn.set_progress_handler(None, 0)
+                self._conn.set_authorizer(None)
+                self._conn.execute("PRAGMA query_only = OFF;")
+
+    @staticmethod
+    def _execute_readonly(conn: sqlite3.Connection, stmt: str, limit: int) -> str:
+        try:
+            cur = conn.execute(stmt)
+        except sqlite3.DatabaseError as e:
+            msg = str(e)
+            if "interrupted" in msg.lower():
+                raise MemoryStoreError(
+                    f"Error: query timed out after {QUERY_TIMEOUT_SECONDS:.0f}s; add WHERE filters or LIMIT."
+                ) from None
+            if "not authorized" in msg.lower() or "readonly" in msg.lower():
+                raise MemoryStoreError(
+                    f"Error: read-only SQL only ({msg}). Use note_set/note_remove to write notes."
+                ) from None
+            raise MemoryStoreError(f"Error: SQL failed ({msg}).") from None
+
+        if cur.description is None:
+            return "(query returned no rows)"
+
+        columns = [desc[0] for desc in cur.description]
+        try:
+            rows = cur.fetchmany(limit + 1)
+        except sqlite3.OperationalError as e:
+            if "interrupted" in str(e).lower():
+                raise MemoryStoreError(
+                    f"Error: query timed out after {QUERY_TIMEOUT_SECONDS:.0f}s; add WHERE filters or LIMIT."
+                ) from None
+            raise MemoryStoreError(f"Error: SQL failed ({e}).") from None
+
+        more = len(rows) > limit
+        rows = rows[:limit]
+        if not rows:
+            return f"0 rows (columns: {', '.join(columns)})"
+
+        lines = [" | ".join(columns), "-" * min(120, max(12, sum(len(c) for c in columns) + 3 * len(columns)))]
+        total_chars = sum(len(ln) + 1 for ln in lines)
+        shown = 0
+        char_truncated = False
+        for row in rows:
+            rendered = " | ".join(_format_cell(val) for val in row)
+            if total_chars + len(rendered) + 1 > MAX_RESULT_CHARS and shown > 0:
+                char_truncated = True
+                break
+            lines.append(rendered)
+            total_chars += len(rendered) + 1
+            shown += 1
+
+        footer = f"\n({shown} row{'s' if shown != 1 else ''} shown"
+        if char_truncated:
+            footer += "; output truncated at 20,000 chars — select fewer columns or narrower rows"
+        elif more:
+            footer += f"; more rows exist beyond limit={limit} — refine WHERE/LIMIT/OFFSET"
+        footer += ")"
+        return "\n".join(lines) + footer
+
+    # ----- helper for optional domain tools (e.g. stitched_map) ---------------------------------------------------
+
+    def iter_events(
+        self,
+        *,
+        kinds: tuple[str, ...] | None = None,
+        from_turn: int | None = None,
+        to_turn: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read-only typed scan of L2 events for optional harness/environment consumers."""
+        where: list[str] = []
+        params: list[Any] = []
+        if kinds:
+            placeholders = ",".join("?" for _ in kinds)
+            where.append(f"kind IN ({placeholders})")
+            params.extend(kinds)
+        if from_turn is not None:
+            where.append("turn >= ?")
+            params.append(int(from_turn))
+        if to_turn is not None:
+            where.append("turn <= ?")
+            params.append(int(to_turn))
+        clause = f" WHERE {' AND '.join(where)}" if where else ""
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT seq, turn, ts, kind, name, text, payload_json, ok FROM events{clause} ORDER BY seq ASC",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]

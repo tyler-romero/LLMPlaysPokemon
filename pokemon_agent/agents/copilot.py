@@ -32,15 +32,12 @@ from pokemon_agent.agents.prompts import (
     HELPER_ANSWER_TEMPLATE,
     HELPER_TASK_PREFIX,
     OBJECTIVE_DUE_PREFIX,
-    CONDENSED_NOTE,
-    NOTICES_HEADER,
     RESUME_STEP_PREFIX,
     START_STEP_PREFIX,
     STEP_PREFIX,
     helper_system_prompt,
     system_prompt,
 )
-from pokemon_agent.history import HistoryIndex
 from pokemon_agent.runs import copy_tree
 from pokemon_agent.tools.base import ToolError, ToolOutput
 from pokemon_agent.tools.factory import DEFAULT_TOOL_NAMES, HELPER_TOOL_NAMES, ToolFactory
@@ -50,11 +47,15 @@ logger = logging.getLogger(__name__)
 # Runtime lock files inside a session folder; never copied into or out of checkpoints.
 SESSION_RUNTIME_FILES = ("*.lock", "*.hold")
 
-# Our memory tools reuse these Copilot built-in names; the SDK requires an explicit override to register them.
-COPILOT_BUILTIN_TOOL_NAMES = {"view", "create", "edit"}
-
 # Tools whose results the model must read before choosing a game action, so it can't list one before its game action.
-READ_TOOLS = {"view", "list", "history", "subagent"}
+READ_TOOLS = {
+    "memory_describe",
+    "memory_search",
+    "memory_query",
+    "memory_view_asset",
+    "subagent",
+    "stitched_map",
+}
 
 CANCELLED_REFUSAL = "Not run: the response it was part of timed out and was cancelled."
 READ_BEFORE_ACTION_REFUSAL = (
@@ -103,8 +104,7 @@ class CopilotAgent(BaseAgent):
     final reply is the tool result.
     """
 
-    # The SDK keeps a session log, so this agent also gets the read-only `history` tool over it.
-    tool_names = [*DEFAULT_TOOL_NAMES, "history", "subagent", "objective", "trigger_compaction"]
+    tool_names = [*DEFAULT_TOOL_NAMES, "subagent", "objective", "trigger_compaction"]
 
     def __init__(self, rom_path, config: CopilotAgentConfig, **kwargs):
         """Initialize the Copilot SDK agent.
@@ -116,23 +116,16 @@ class CopilotAgent(BaseAgent):
         """
         super().__init__(rom_path, **kwargs)
         self.config = config
-        self.system_prompt = system_prompt(config.model)
+        self.system_prompt = system_prompt(config.model, stitched_map=self.stitched_map)
         # In a durable run, the SDK's session lives inside the run folder under a stable ID so it can be resumed.
         self.copilot_home = self.run_store.root / "copilot-sdk" if self.run_store else Path(config.copilot_home)
         self.session_id = self.run_store.run_id if self.run_store else None
         self.resume_session = False
 
-        self.helper_factory = ToolFactory(self.emulator, HELPER_TOOL_NAMES, memory=self.memory)
+        helper_tools = [*HELPER_TOOL_NAMES, *(["stitched_map"] if self.stitched_map else [])]
+        self.helper_factory = ToolFactory(self.emulator, helper_tools, memory=self.memory)
         for tool in self.helper_factory.tools.values():
             tool.emit = self.emit
-        self._history: HistoryIndex | None = None
-        # The number of the summary the conversation was just condensed into, until the next turn mentions it.
-        self._condensed: int | None = None
-        if self.session_id:
-            index = self._history = HistoryIndex(self._session_dir() / "events.jsonl", self.run_store.events_path)
-            for factory in (self.tool_factory, self.helper_factory):
-                if history_tool := factory.tools.get("history"):
-                    history_tool.index = index
         self._game_actions = {tool.name for tool in self.tool_factory.tools.values() if tool.ends_turn}
         # The tool calls of the latest response from the main agent and from its helper, from their assistant.message.
         self._batch = _Batch()
@@ -202,6 +195,13 @@ class CopilotAgent(BaseAgent):
                 answer = ToolError(f"Error: the helper failed ({type(e).__name__}: {e}).")
             failed = isinstance(answer, ToolError)
             self.emit("tool_result", id=call_id, result=answer, ok=not failed)
+            self.memory.append_event(
+                "tool",
+                name="subagent",
+                text=str(answer),
+                payload={"call_id": call_id, "args": args},
+                ok=not failed,
+            )
             if failed:
                 return ToolResult(text_result_for_llm=answer, result_type="failure", error=answer)
             return ToolResult(text_result_for_llm=answer)
@@ -230,7 +230,6 @@ class CopilotAgent(BaseAgent):
                 handler=in_order(tool.name, helper_handler if tool.name == "subagent" else make_handler(tool.name)),
                 skip_permission=True,
                 is_terminal=tool.ends_turn,
-                overrides_built_in_tool=tool.name in COPILOT_BUILTIN_TOOL_NAMES,
             )
             for tool in factory.tools.values()
         ]
@@ -249,17 +248,13 @@ class CopilotAgent(BaseAgent):
         return options
 
     def _step_message(
-        self, prefix_content: str, observation: GameObservation | None = None, with_memory_listing: bool = False
+        self, prefix_content: str, observation: GameObservation | None = None
     ) -> tuple[str, list[dict]]:
-        """Build the step prompt text and screenshot attachment from a new observation of the game, or a given one.
-        The memory file list is included only on request (a helper's one message); the main agent uses 'list'."""
-        notices = []
+        """Build the step prompt text (with L0 pinned memory) and screenshot attachment."""
         if observation is None:  # the main agent's turn (a helper reuses the turn's observation)
             observation = self._observation = self.observe()
-            if lines := self.notices():
-                notices = [NOTICES_HEADER, *(f"- {line}" for line in lines)]
-        sections = self.game_state_sections(observation, self.memory.list({}) if with_memory_listing else None)
-        prompt = "\n".join([prefix_content, *notices, *sections])
+        sections = self.game_state_sections(observation, l0_memory=self.memory.render_l0())
+        prompt = "\n".join([prefix_content, *sections])
         attachments = [
             {"type": "blob", "data": observation.screenshot_b64, "mimeType": "image/png", "displayName": "screenshot"}
         ]
@@ -311,8 +306,8 @@ class CopilotAgent(BaseAgent):
         logger.info(f"[Tool] Denied {name}: {reason}")
         return {"permissionDecision": "deny", "permissionDecisionReason": reason}
 
-    def _emit_reasoning(self, message: AssistantMessageData):
-        """Show the response's reasoning, split into the titled parts the provider summarized it as."""
+    def _emit_reasoning(self, message: AssistantMessageData) -> str:
+        """Show the response's reasoning, split into titled parts, and return the combined reasoning text."""
         parts = []
         blocks = message.reasoning_blocks.blocks if message.reasoning_blocks else None
         for block in blocks or []:
@@ -326,6 +321,7 @@ class CopilotAgent(BaseAgent):
         text = "\n\n".join(part["text"] for part in parts) or (message.reasoning_text or "").strip()
         if text:
             self.emit("thought", text=text, parts=parts or None, reasoning=True, step=self.steps_completed + 1)
+        return text
 
     def _log_event(self, event: SessionEvent, helper: bool = False):
         """Log and publish a session event; `helper` marks events from a subagent helper's session."""
@@ -338,11 +334,21 @@ class CopilotAgent(BaseAgent):
                     batch = self._helper_batch if helper else self._batch
                     if calls != batch.calls:
                         setattr(self, "_helper_batch" if helper else "_batch", _Batch(calls))
+                reasoning_text = ""
                 if not message.chunk_index:
-                    self._emit_reasoning(message)
+                    reasoning_text = self._emit_reasoning(message)
                 if message.content:
                     logger.info(f"[Text] {message.content}")
                     self.emit("thought", text=message.content, step=self.steps_completed + 1)
+                if not helper and not message.chunk_index:
+                    combined = "\n\n".join(filter(None, [reasoning_text, (message.content or "").strip()]))
+                    req_names = [r.name for r in (message.tool_requests or [])]
+                    if combined or req_names:
+                        self.memory.append_event(
+                            "reasoning",
+                            text=combined,
+                            payload={"tool_requests": req_names} if req_names else None,
+                        )
             case ToolExecutionStartData(tool_name=name, arguments=arguments):
                 logger.info(f"[Tool] Using tool {name} with args {arguments}")
             case AssistantUsageData() as usage if not helper:  # the plate shows the main agent's context
@@ -350,12 +356,23 @@ class CopilotAgent(BaseAgent):
                 self.emit("usage", input=usage.input_tokens, output=usage.output_tokens)
             case SessionCompactionCompleteData() as compaction:
                 logger.info(f"[Agent] Context compacted: success={compaction.success}")
+                summary_text = (compaction.summary_content or "").strip()
                 if compaction.success and not helper:
-                    self._condensed = int(getattr(compaction, "checkpoint_number", None) or 0)
-                    self.notes_condensed()
+                    ep_id = self.memory.record_episode(summary_text, end_turn=self.steps_completed + 1)
+                    self.memory.append_event(
+                        "compaction",
+                        text=summary_text,
+                        payload={
+                            "episode_id": ep_id,
+                            "pre_tokens": compaction.pre_compaction_tokens,
+                            "post_tokens": compaction.post_compaction_tokens,
+                        },
+                        ok=True,
+                    )
+                    self.publish_memory()
                 self.emit(
                     "summary",
-                    text=compaction.summary_content or "",
+                    text=summary_text,
                     before=compaction.pre_compaction_tokens,
                     after=compaction.post_compaction_tokens,
                 )
@@ -400,8 +417,6 @@ class CopilotAgent(BaseAgent):
                     self._objective_set = False
                     if self._objective_due():
                         prefix_content = f"{OBJECTIVE_DUE_PREFIX}\n{prefix_content}"
-                    if self._condensed is not None:
-                        prefix_content = f"{prefix_content}\n{self._condensed_note()}".strip()
                     await self._send_step(session, prefix_content)
                     if self._compaction_request is not None:
                         await self._compact(session)
@@ -421,11 +436,9 @@ class CopilotAgent(BaseAgent):
             return ToolError("Error: a helper is already working; wait for its answer before asking another.")
         step = self.steps_completed + 1
         # The helper sees the observation that started this step: observing again could advance the game.
-        prompt, attachments = self._step_message(
-            HELPER_TASK_PREFIX.format(task=task), self._observation, with_memory_listing=True
-        )
+        prompt, attachments = self._step_message(HELPER_TASK_PREFIX.format(task=task), self._observation)
         options = self._session_options(
-            helper_system_prompt(self.config.model, self.config.helper_max_tool_calls),
+            helper_system_prompt(self.config.model, self.config.helper_max_tool_calls, stitched_map=self.stitched_map),
             self.helper_factory,
             self._limit_helper_tools,
             helper=True,
@@ -495,18 +508,6 @@ class CopilotAgent(BaseAgent):
         if used >= threshold:
             return note + "which it has passed, so it will be condensed soon."
         return note + f"{threshold - used:,} tokens from now."
-
-    def _condensed_note(self, shown: int = 8) -> str:
-        """Titles of the summaries before the one the conversation was just condensed into ("" if none yet)."""
-        newest, self._condensed = self._condensed, None
-        if self._history is None:
-            return ""
-        self._history.refresh()
-        earlier = [s for s in self._history.summaries if not newest or s.number < newest][-shown:]
-        if not earlier:
-            return ""
-        titles = "\n".join(f"- #{s.number} (turn {s.turn}): {s.title}" for s in reversed(earlier))
-        return CONDENSED_NOTE.format(titles=titles)
 
     async def _compact(self, session):
         """Condense the conversation now, as the model asked with 'trigger_compaction'."""

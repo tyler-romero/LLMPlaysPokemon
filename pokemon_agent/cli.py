@@ -77,6 +77,12 @@ def main():
         default=None,
         help="Give the model a text-based map of the screen each step (default: on, or a resumed run's setting)",
     )
+    parser.add_argument(
+        "--stitched-map",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable the optional Pokemon-specific stitched_map tool (default: off, or a resumed run's setting)",
+    )
 
     parser.add_argument(
         "--observe",
@@ -99,6 +105,51 @@ def main():
         print("Place the ROM in the root directory or specify its path with --rom.")
         return
 
+    # Every run is durable: it gets a run folder with checkpoints, and --resume continues it.
+    if args.resume:
+        try:
+            run = RunStore.open(args.resume)
+        except FileNotFoundError as e:
+            parser.error(str(e))
+        meta = run.meta
+        if args.agent and args.agent != meta["agent"]:
+            parser.error(f"{args.resume} is a {meta['agent']!r} run; it can't be resumed as {args.agent!r}")
+        if args.model and args.model != meta.get("model"):
+            parser.error(f"{args.resume} uses model {meta.get('model')!r}; it can't be resumed with {args.model!r}")
+        args.agent, args.model = meta["agent"], meta.get("model")
+        args.steps = args.steps or meta.get("steps", 250)
+        if args.text_map is None:
+            args.text_map = meta.get("text_map", True)
+        if args.stitched_map is None:
+            args.stitched_map = meta.get("stitched_map", False)
+        run.update_meta(steps=args.steps, text_map=args.text_map, stitched_map=args.stitched_map)
+        checkpoint = run.latest_checkpoint()
+        if not checkpoint:
+            parser.error(f"{args.resume} has no complete checkpoint to resume")
+        resume_seq = json.loads((checkpoint / "checkpoint.json").read_text()).get("observer_seq")
+    else:
+        args.agent = args.agent or "simple"
+        args.steps = args.steps or 250
+        if args.text_map is None:
+            args.text_map = True
+        if args.stitched_map is None:
+            args.stitched_map = False
+        run = RunStore.create(
+            args.runs_dir,
+            {
+                "agent": args.agent,
+                "model": _effective_model(args),
+                "steps": args.steps,
+                "load_state": args.load_state,
+                "text_map": args.text_map,
+                "stitched_map": args.stitched_map,
+            },
+        )
+        resume_seq = None
+
+    # The hub records the run's event history even without --observe, so a later --observe shows the whole run.
+    observer = ObserverHub(event_log=run.events_path, resume_seq=resume_seq)
+
     # Create and run agent
     agent = AGENT_BUILDERS[args.agent](
         args,
@@ -111,6 +162,7 @@ def main():
         run=run,
         resume=bool(args.resume),
         text_map=args.text_map,
+        stitched_map=args.stitched_map,
     )
     print(f"\nRun folder: {run.root} (resume with --resume {run.root})\n", flush=True)
 

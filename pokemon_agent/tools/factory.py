@@ -1,26 +1,26 @@
 import logging
 
+from pokemon_agent.memory.store import MemoryStore
 from pokemon_agent.tools.base import Tool, ToolError, ToolOutput
 from pokemon_agent.tools.compaction_tool import TriggerCompactionTool
 from pokemon_agent.tools.game_tools import (
     OnScreenKeyboardTool,
     PressButtonsTool,
 )
-from pokemon_agent.tools.history_tool import HistoryTool
+from pokemon_agent.tools.map_tool import StitchedMapTool
+from pokemon_agent.tools.memory_tools import (
+    MEMORY_READ_TOOL_NAMES,
+    MEMORY_TOOL_NAMES,
+    MemoryDescribeTool,
+    MemoryQueryTool,
+    MemorySearchTool,
+    MemoryTool,
+    MemoryViewAssetTool,
+    NoteRemoveTool,
+    NoteSetTool,
+)
 from pokemon_agent.tools.objective_tool import ObjectiveTool
 from pokemon_agent.tools.subagent_tool import SubagentTool
-from pokemon_agent.memory.store import MemoryStore
-from pokemon_agent.tools.memory_tools import (
-    MemoryCreateTool,
-    MemoryFileTool,
-    MemoryDeleteTool,
-    MemoryEditTool,
-    MemoryInsertTool,
-    MemoryListTool,
-    MemoryRenameTool,
-    MemorySaveScreenshotTool,
-    MemoryViewTool,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -29,43 +29,34 @@ TOOL_CLASSES: dict[str, type[Tool]] = {
     for tool_class in [
         PressButtonsTool,
         OnScreenKeyboardTool,
-        HistoryTool,
+        StitchedMapTool,
         SubagentTool,
         ObjectiveTool,
         TriggerCompactionTool,
-        MemoryViewTool,
-        MemoryListTool,
-        MemorySaveScreenshotTool,
-        MemoryCreateTool,
-        MemoryEditTool,
-        MemoryInsertTool,
-        MemoryDeleteTool,
-        MemoryRenameTool,
+        MemoryDescribeTool,
+        MemorySearchTool,
+        MemoryQueryTool,
+        MemoryViewAssetTool,
+        NoteSetTool,
+        NoteRemoveTool,
     ]
 }
 
 DEFAULT_TOOL_NAMES = [
     "press_buttons",
     "on_screen_keyboard_input",
-    "view",
-    "list",
-    "save_screenshot",
-    "create",
-    "edit",
-    "insert",
-    "delete",
-    "rename",
+    *MEMORY_TOOL_NAMES,
 ]
 
-# A helper (see SubagentTool) only reads: memory files and the main agent's history. It can't play or write.
-HELPER_TOOL_NAMES = ["view", "list", "history"]
+# A helper (see SubagentTool) only reads: L1/L2 search, SQL query, schema describe, and viewing assets.
+HELPER_TOOL_NAMES = list(MEMORY_READ_TOOL_NAMES)
 
 
 class ToolFactory:
     """Factory for creating tool instances."""
 
     def __init__(self, emulator, tool_names: list[str] | None = None, memory: MemoryStore | None = None):
-        """Initialize the selected tools (DEFAULT_TOOL_NAMES if None); memory tools use the given memory store."""
+        """Initialize the selected tools (DEFAULT_TOOL_NAMES if None); memory-backed tools share `memory`."""
         self.emulator = emulator
         tool_names = DEFAULT_TOOL_NAMES if tool_names is None else tool_names
         unknown = set(tool_names) - TOOL_CLASSES.keys()
@@ -73,7 +64,7 @@ class ToolFactory:
             raise ValueError(f"Unknown tools: {sorted(unknown)}; available: {sorted(TOOL_CLASSES)}")
         self.tools: dict[str, Tool] = {
             name: TOOL_CLASSES[name](emulator, memory)
-            if issubclass(TOOL_CLASSES[name], MemoryFileTool)
+            if issubclass(TOOL_CLASSES[name], (MemoryTool, StitchedMapTool))
             else TOOL_CLASSES[name](emulator)
             for name in tool_names
         }
